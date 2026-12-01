@@ -1,0 +1,31 @@
+# Secrets and environment
+.env
+client_secret*.json
+*.pem
+*.key
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+backups/
+logs/
+*.bak
+*.phbdb
+*.phbevents
+*.phbapp
+*.dpapi
+*.egg-info/
+
+# IDE and OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.log

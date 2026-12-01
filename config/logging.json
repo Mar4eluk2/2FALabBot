@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "file_logging_enabled": false,
+  "formatters": {
+    "structured": {
+      "()": "app.logging_.formatters.StructuredLineFormatter"
+    }
+  },
+  "filters": {
+    "mask_secrets": {
+      "()": "app.logging_.filters.SecretMaskingFilter"
+    }
+  },
+  "handlers": {
+    "auth_file": {
+      "enabled": false,
+      "class": "logging.handlers.TimedRotatingFileHandler",
+      "level": "INFO",
+      "formatter": "structured",
+      "filters": ["mask_secrets"],
+      "filename": "logs/auth.log",
+      "when": "midnight",
+      "interval": 1,
+      "backupCount": 30,
+      "encoding": "utf-8"
+    },
+    "access_file": {
+      "enabled": false,
+      "class": "logging.handlers.TimedRotatingFileHandler",
+      "level": "INFO",
+      "formatter": "structured",
+      "filters": ["mask_secrets"],
+      "filename": "logs/access.log",
+      "when": "midnight",
+      "interval": 1,
+      "backupCount": 30,
+      "encoding": "utf-8"
+    },
+    "db_file": {
+      "enabled": false,
+      "class": "logging.handlers.RotatingFileHandler",
+      "level": "INFO",
+      "formatter": "structured",
+      "filters": ["mask_secrets"],
+      "filename": "logs/db.log",
+      "maxBytes": 5242880,
+      "backupCount": 5,
+      "encoding": "utf-8"
+    },
+    "app_file": {
+      "enabled": false,
+      "class": "logging.handlers.RotatingFileHandler",
+      "level": "INFO",
+      "formatter": "structured",
+      "filters": ["mask_secrets"],
+      "filename": "logs/app.log",
+      "maxBytes": 5242880,
+      "backupCount": 5,
+      "encoding": "utf-8"
+    },
+    "error_file": {
+      "enabled": false,
+      "class": "logging.handlers.RotatingFileHandler",
+      "level": "ERROR",
+      "formatter": "structured",
+      "filters": ["mask_secrets"],
+      "filename": "logs/error.log",
+      "maxBytes": 5242880,
+      "backupCount": 5,
+      "encoding": "utf-8"
+    }
+  },
+  "loggers": {
+    "auth": {
+      "level": "INFO",
+      "handlers": [],
+      "propagate": false
+    },
+    "access": {
+      "level": "INFO",
+      "handlers": [],
+      "propagate": false
+    },
+    "db": {
+      "level": "INFO",
+      "handlers": [],
+      "propagate": false
+    },
+    "app": {
+      "level": "INFO",
+      "handlers": [],
+      "propagate": false
+    }
+  },
+  "root": {
+    "level": "WARNING",
+    "handlers": []
+  }
+}
