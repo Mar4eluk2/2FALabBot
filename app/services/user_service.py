@@ -6,11 +6,9 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 from app.db.connection import get_cursor
-from app.db.audit import AuditLogger
-from app.logging_ import log_access_event, log_auth_event
+from app.services.event_log_service import log_event
 from app.services import AccessDeniedError, ServiceError, UserSession
 
 
@@ -19,18 +17,8 @@ class UserService:
     def _assert_admin(caller: UserSession) -> None:
         """Проверяет права администратора в сервисном слое."""
         if caller.role_name != "admin":
-            log_access_event(
-                "ACCESS_DENIED",
-                user=caller.login,
-                message=f"Попытка административного действия пользователем с ролью '{caller.role_name}'",
-            )
-            AuditLogger.log(
-                "ACCESS_DENIED",
-                "WARNING",
-                f"Попытка выполнения административного действия пользователем с ролью '{caller.role_name}'",
-                user_id=caller.user_id,
-                user_login=caller.login,
-            )
+            log_event("ACCESS", "ACCESS_DENIED", "WARNING", "FAILURE", caller,
+                      "Отказано в выполнении административного действия.")
             raise AccessDeniedError("Действие запрещено: требуются права администратора.")
 
     @classmethod
@@ -70,7 +58,8 @@ class UserService:
                 return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
         else:
-            log_access_event("ACCESS_DENIED", user=caller.login, message=f"Пользователь с ролью '{caller.role_name}' не имеет доступа к просмотру учетных записей")
+            log_event("ACCESS", "ACCESS_DENIED", "WARNING", "FAILURE", caller,
+                      "Отказано в просмотре учётных записей.")
             raise AccessDeniedError("Пользователь с ролью 'pharmacist' не имеет доступа к просмотру учетных записей.")
 
     @classmethod
@@ -90,7 +79,6 @@ class UserService:
                 "EXEC dbo.sp_ApproveUser @admin_user_id=?, @target_user_id=?, @new_status='approved', @new_role_id=?",
                 (caller.user_id, target_user_id, role_id),
             )
-        log_auth_event("REGISTER_APPROVED", user=caller.login, message=f"Одобрена заявка пользователя ID={target_user_id} с ролью {target_role_name}")
 
     @classmethod
     def reject_user(cls, caller: UserSession, target_user_id: int) -> None:
@@ -102,7 +90,6 @@ class UserService:
                 "EXEC dbo.sp_ApproveUser @admin_user_id=?, @target_user_id=?, @new_status='rejected', @new_role_id=NULL",
                 (caller.user_id, target_user_id),
             )
-        log_auth_event("REGISTER_REJECTED", user=caller.login, message=f"Отклонена заявка пользователя ID={target_user_id}")
 
     @classmethod
     def change_user_role(cls, caller: UserSession, target_user_id: int, new_role_name: str) -> None:
@@ -136,14 +123,9 @@ class UserService:
                 (role_id, target_user_id),
             )
 
-        log_access_event("ROLE_CHANGED", user=caller.login, message=f"Роль пользователя [{target_login}] изменена на [{new_role_name}]", level=logging.INFO)
-        AuditLogger.log(
-            "ROLE_CHANGED",
-            "SUCCESS",
-            f"Роль пользователя [{target_login}] изменена на [{new_role_name}]",
-            user_id=caller.user_id,
-            user_login=target_login,
-        )
+        log_event("ACCESS", "ROLE_CHANGED", result="SUCCESS", user=caller,
+                  message="Изменена роль пользователя.",
+                  details={"target_user_id": target_user_id, "old_role": target_role, "new_role": new_role_name})
 
     @classmethod
     def unlink_telegram(cls, caller: UserSession, target_user_id: int) -> None:
@@ -162,14 +144,8 @@ class UserService:
                 (target_user_id),
             )
 
-        log_auth_event("TG_UNLINKED", user=caller.login, message=f"Telegram пользователя [{target_login}] отвязан администратором")
-        AuditLogger.log(
-            "TELEGRAM_UNLINKED_BY_ADMIN",
-            "SUCCESS",
-            f"Telegram пользователя [{target_login}] был отвязан администратором",
-            user_id=caller.user_id,
-            user_login=target_login,
-        )
+        log_event("AUTH", "TG_UNLINKED", result="SUCCESS", user=caller, auth_method="telegram",
+                  message="Telegram отвязан администратором.", details={"target_user_id": target_user_id})
 
     @classmethod
     def set_user_blocked(cls, caller: UserSession, target_user_id: int, blocked: bool) -> None:
@@ -204,21 +180,14 @@ class UserService:
             )
 
         event_code = "USER_BLOCKED" if blocked else "USER_UNBLOCKED"
-        log_access_event(event_code, user=caller.login, message=f"Статус пользователя [{target_login}] изменен на [{new_status}]", level=logging.WARNING if blocked else logging.INFO)
-        AuditLogger.log(
-            event_code,
-            "SUCCESS",
-            f"Статус пользователя [{target_login}] изменен на [{new_status}]",
-            user_id=caller.user_id,
-            user_login=target_login,
-        )
+        log_event("ACCESS", event_code, "WARNING" if blocked else "INFO", "SUCCESS", caller,
+                  "Изменён статус пользователя.", details={"target_user_id": target_user_id, "status": new_status})
 
     @staticmethod
     def verify_admin_password(caller: UserSession, admin_password: str) -> None:
         """PAM-проверка: повторное подтверждение пароля для критических привилегированных операций."""
         UserService._assert_admin(caller)
         from app.security.hashing import verify_password
-        from app.services.event_log_service import log_event
 
         with get_cursor() as cursor:
             cursor.execute("""
@@ -268,7 +237,6 @@ class UserService:
         if admin_password is not None:
             cls.verify_admin_password(caller, admin_password)
 
-        from app.services.event_log_service import log_event
 
         with get_cursor() as cursor:
             cursor.execute(
@@ -311,13 +279,6 @@ class UserService:
                 "deleted_login": target_login,
                 "deleted_role": target_role,
             },
-        )
-        AuditLogger.log(
-            "USER_DELETED",
-            "WARNING",
-            f"Удален пользователь [{target_login}] (ID={target_user_id}, роль={target_role})",
-            user_id=caller.user_id,
-            user_login=target_login,
         )
         return target_login
 

@@ -113,7 +113,7 @@ def verify_event_log_sequence() -> dict[str, Any]:
             gaps = max(0, int(expected) - int(cnt))
             return {"ok": gaps == 0, "count": int(cnt), "min_id": int(min_id), "max_id": int(max_id), "gaps": gaps}
     except Exception as e:
-        return {"ok": False, "error": str(e), "gaps": -1}
+        return {"ok": False, "error_type": type(e).__name__, "gaps": -1}
 
 
 def verify_integrity(caller: UserSession | None = None) -> tuple[bool, dict[str, Any]]:
@@ -168,8 +168,8 @@ def verify_integrity(caller: UserSession | None = None) -> tuple[bool, dict[str,
             level="INFO",
             result="SUCCESS",
             user=caller,
-            message=f"Проверка целостности ПО и журнала пройдена успешно ({len(actual)} файлов)",
-            details=report,
+            message=f"Проверка целостности файлов ПО пройдена ({len(actual)} файлов).",
+            details={"checked_files": len(actual)},
         )
     else:
         log_event(
@@ -180,9 +180,16 @@ def verify_integrity(caller: UserSession | None = None) -> tuple[bool, dict[str,
             user=caller,
             message=(
                 f"Нарушение целостности! Изменено: {len(modified)}, "
-                f"удалено: {len(missing)}, разрывы журнала: {seq_info.get('gaps')}"
+                f"удалено: {len(missing)}"
             ),
-            details=report,
+            details={"modified": modified, "missing": missing, "added": added},
         )
 
+    if not seq_info["ok"]:
+        failed = "error_type" in seq_info
+        log_event("SYSTEM", "EVENT_LOG_CHECK_FAILED" if failed else "EVENT_LOG_SEQUENCE_GAPS",
+                  "WARNING" if failed else "INFO",
+                  "FAILURE" if failed else None, user=caller, details=seq_info,
+                  message="Не удалось проверить последовательность журнала." if failed
+                  else "В нумерации событий есть пропуски. Они возможны после архивирования и отката транзакций.")
     return is_ok, report

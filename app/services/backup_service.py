@@ -236,8 +236,8 @@ class BackupService:
         path = Path(backup_file_path)
         directory = cls._get_backup_directory()
         event_copy = directory / f"pre_restore_events_{uuid4().hex}.phbevents"
-        log_event("BACKUP", "RESTORE_STARTED", "WARNING", "SUCCESS", caller,
-                  "Начато восстановление базы данных.", {"file_name": path.name})
+        log_event("BACKUP", "RESTORE_STARTED", "WARNING", user=caller,
+                  message="Начато восстановление базы данных.", details={"file_name": path.name})
         try:
             with _readable_sql_backup(path, directory) as raw:
                 _verify_sql_backup(raw)
@@ -259,11 +259,12 @@ class BackupService:
             legacy_ids = upgrade_restored_schema()
             restored_count = merge_event_archive(event_copy, match_legacy=legacy_ids)
         except Exception as exc:
-            log_event("BACKUP", "RESTORE_FAILED", "CRITICAL", "FAILURE", message="Восстановление базы или журнала прервано.",
-                      actor_login=caller.login, details={"file_name": path.name, "event_archive": event_copy.name})
+            log_event("BACKUP", "RESTORE_FAILED", "CRITICAL", "FAILURE", caller,
+                      message="Восстановление базы или журнала прервано.",
+                      details={"file_name": path.name, "event_archive": event_copy.name})
             suffix = f" Копия журнала сохранена в {event_copy.name}." if event_copy.exists() else ""
             raise ServiceError(f"Восстановление базы или журнала не завершено: {exc}.{suffix}") from exc
-        log_event("BACKUP", "RESTORE_OK", result="SUCCESS", actor_login=caller.login,
+        log_event("BACKUP", "RESTORE_OK", result="SUCCESS", user=caller,
                   message="База восстановлена, журнал событий объединён.",
                   details={"file_name": path.name, "events_added": restored_count})
         return {"status": "SUCCESS", "file_name": path.name, "restored_events_count": restored_count,

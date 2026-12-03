@@ -175,8 +175,10 @@ class PharmacistTab(ctk.CTkFrame):
         top_bar = ctk.CTkFrame(self.tab_expired)
         top_bar.pack(fill="x", padx=10, pady=(10, 5))
 
-        btn_ref = ctk.CTkButton(top_bar, text="🔄 Проверить просроченные и критические партии", command=self.refresh_expired)
+        btn_ref = ctk.CTkButton(top_bar, text="Проверить сроки годности", command=self.refresh_expired)
         btn_ref.pack(side="left", padx=5, pady=5)
+        self.lbl_expired = ctk.CTkLabel(top_bar, text="")
+        self.lbl_expired.pack(side="left", padx=10, pady=5)
 
         table_frame = ctk.CTkFrame(self.tab_expired)
         table_frame.pack(fill="both", expand=True, padx=10, pady=5)
@@ -293,13 +295,13 @@ class PharmacistTab(ctk.CTkFrame):
             pass
 
     def refresh_expired(self) -> None:
-        for it in self.tree_expired.get_children():
-            self.tree_expired.delete(it)
         try:
             exp_list = PharmacyService.get_expired_batches(self.session)
+            for item in self.tree_expired.get_children():
+                self.tree_expired.delete(item)
             for b in exp_list:
-                days_left = b.get("days_until_expiry", 0)
-                status_days = f"❌ Просрочен ({days_left} дн.)" if days_left <= 0 else f"⚠️ {days_left} дн."
+                days_left = b["days_until_expiry"]
+                status_days = f"Просрочена ({-days_left} дн.)" if days_left < 0 else f"{days_left} дн." if days_left else "Истекает сегодня"
                 self.tree_expired.insert(
                     "", "end",
                     values=(
@@ -314,7 +316,10 @@ class PharmacistTab(ctk.CTkFrame):
                         status_days,
                     ),
                 )
+            status = f"Найдено партий: {len(exp_list)}" if exp_list else "Нет просроченных партий и партий со сроком до 30 дней"
+            self.lbl_expired.configure(text=f"{status} · проверено в {datetime.datetime.now():%H:%M:%S}")
         except Exception as e:
+            self.lbl_expired.configure(text="Проверка завершилась ошибкой")
             messagebox.showerror("Ошибка", f"Не удалось загрузить просроченные партии: {e}")
 
     def _on_process_sale(self) -> None:

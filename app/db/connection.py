@@ -8,14 +8,23 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from threading import Lock
 from typing import Generator
 import pyodbc
 
 from app.config import config
 from app.logging_ import log_db_event
 
-logger = logging.getLogger(__name__)
+_connection_status_lock = Lock()
+_connection_failed = False
 
+
+def _connection_state_changed(failed: bool) -> bool:
+    global _connection_failed
+    with _connection_status_lock:
+        changed = _connection_failed != failed
+        _connection_failed = failed
+        return changed
 
 class DatabaseError(Exception):
     """Исключение при работе с базой данных."""
@@ -38,8 +47,8 @@ def get_connection(autocommit: bool = False, skip_log: bool = False) -> Generato
         conn.setdecoding(pyodbc.SQL_CHAR, encoding="utf-8")
         conn.setdecoding(pyodbc.SQL_WCHAR, encoding="utf-16le")
         conn.setencoding(encoding="utf-16le")
-        if not skip_log:
-            log_db_event("DB_CONNECT_OK", f"Подключение к базе данных {config.db_name} успешно установлено", level=logging.DEBUG)
+        if not skip_log and _connection_state_changed(failed=False):
+            log_db_event("DB_CONNECTION_RECOVERED", "Связь с БД восстановлена.", result="SUCCESS")
         yield conn
         if not autocommit:
             conn.commit()
@@ -49,13 +58,11 @@ def get_connection(autocommit: bool = False, skip_log: bool = False) -> Generato
                 conn.rollback()
             except Exception:
                 pass
-        err_msg = str(e)
-        if not skip_log:
-            if conn is None:
-                log_db_event("DB_CONNECT_FAILED", f"Ошибка подключения к БД: {err_msg}", level=logging.ERROR)
-            else:
-                log_db_event("SQL_ERROR", f"Ошибка выполнения SQL: {err_msg}", level=logging.ERROR)
-        logger.error("Ошибка базы данных MS SQL Server: %s", err_msg)
+        if not skip_log and (conn is not None or _connection_state_changed(failed=True)):
+            code = "DB_CONNECT_FAILED" if conn is None else "SQL_ERROR"
+            message = "Не удалось подключиться к БД." if conn is None else "Ошибка выполнения операции в БД."
+            sqlstate = e.args[0] if e.args and isinstance(e.args[0], str) and len(e.args[0]) == 5 else None
+            log_db_event(code, message, level=logging.ERROR, details={"sqlstate": sqlstate})
         raise DatabaseError(f"Ошибка СУБД: {e}") from e
     finally:
         if conn:
@@ -84,14 +91,13 @@ def test_connection() -> tuple[bool, str]:
     Возвращает (success, message).
     """
     try:
-        with get_cursor(autocommit=True) as cursor:
+        with get_cursor(autocommit=True, skip_log=True) as cursor:
             cursor.execute("SELECT 1 AS test")
             row = cursor.fetchone()
             if row and row[0] == 1:
-                log_db_event("DB_CONNECT_OK", "Тестовая проверка соединения с MS SQL Server прошла успешно", level=logging.INFO)
                 return True, "Соединение с MS SQL Server успешно установлено."
             log_db_event("DB_CONNECT_FAILED", "Неожиданный ответ сервера при проверке соединения", level=logging.ERROR)
             return False, "Неожиданный ответ сервера."
-    except Exception as e:
-        log_db_event("DB_CONNECT_FAILED", f"Не удалось подключиться к MS SQL Server: {e}", level=logging.ERROR)
-        return False, f"Не удалось подключиться к MS SQL Server: {e}"
+    except Exception:
+        log_db_event("DB_CONNECT_FAILED", "Не удалось подключиться к MS SQL Server.", level=logging.ERROR)
+        return False, "Не удалось подключиться к MS SQL Server."

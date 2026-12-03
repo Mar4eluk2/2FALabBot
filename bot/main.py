@@ -12,10 +12,17 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from errno import EACCES, EAGAIN, EDEADLK
+from hashlib import sha256
 import logging
+import os
 import sys
+import threading
+import time
 import uuid
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
@@ -26,19 +33,71 @@ from telegram.ext import (
 )
 
 from app.config import config
-from app.db.connection import get_cursor
-from app.db.audit import AuditLogger
+from app.db.connection import DatabaseError, get_cursor
+from app.services.event_log_service import flush_fallback_events, log_event
 from app.logging_ import (
     setup_logging,
     log_app_event,
-    log_auth_event,
     install_global_excepthook,
 )
+from app.security.backup_crypto import state_directory
 from app.security.tokens import hash_code
 
-setup_logging(prefix="bot_")
-install_global_excepthook()
-logger = logging.getLogger("bot_app")
+logger = logging.getLogger("app.bot")
+POLLING_WARNING_INTERVAL = 300
+
+
+@contextmanager
+def _polling_lock(token: str):
+    token_id = sha256(token.encode("utf-8")).hexdigest()
+    directory = state_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f"telegram-{token_id}.lock").open("ab") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (EACCES, EAGAIN, EDEADLK):
+                raise
+            yield False
+        else:
+            yield True
+
+
+def _polling_error_handler():
+    last_report: dict[str, float] = {}
+
+    async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        error = context.error
+        if update is None and isinstance(error, Conflict):
+            code = "BOT_POLLING_CONFLICT"
+            if "webhook" in str(error).casefold():
+                message = "Telegram отклонил получение обновлений: для бота настроен вебхук."
+            else:
+                message = "Telegram отклонил получение обновлений: их уже запрашивает другой экземпляр бота."
+        elif update is None and isinstance(error, RetryAfter):
+            code, message = "BOT_POLLING_RATE_LIMIT", "Telegram временно ограничил получение обновлений."
+        elif update is None and isinstance(error, NetworkError) and not isinstance(error, BadRequest):
+            code, message = "BOT_POLLING_NETWORK", "Связь с Telegram временно недоступна. Бот повторяет запрос."
+        else:
+            log_app_event("BOT_ERROR", message="Ошибка в Telegram-боте.",
+                          level=logging.ERROR, exc_info=error, source="bot")
+            return
+
+        now = time.monotonic()
+        if code not in last_report or now - last_report[code] >= POLLING_WARNING_INTERVAL:
+            last_report[code] = now
+            log_app_event(code, message=message, level=logging.WARNING, result="FAILURE",
+                          details={"exception_type": type(error).__name__}, source="bot")
+
+    return on_error
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -52,7 +111,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Если передан аргумент — это код привязки
     if args and len(args) > 0:
         link_code = args[0].strip().upper()
-        logger.info("Попытка привязки Telegram с кодом: %s от chat_id: %s", link_code, chat_id)
 
         try:
             with get_cursor() as cursor:
@@ -99,20 +157,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     (code_id,),
                 )
 
-            log_auth_event(
-                "TG_LINKED",
-                user=user_login,
-                message=f"Telegram успешно привязан к аккаунту (chat_id: {chat_id})",
-                auth_method="telegram",
-                source="bot",
-            )
-            AuditLogger.log(
-                "TELEGRAM_LINKED",
-                "SUCCESS",
-                f"Telegram успешно привязан к пользователю [{user_login}] (chat_id: {chat_id})",
-                user_id=user_id,
-                user_login=user_login,
-            )
+            log_event("AUTH", "TG_LINKED", result="SUCCESS", user=user_id, actor_login=user_login,
+                      message="Telegram привязан к учётной записи.", auth_method="telegram", source="bot",
+                      details={"previous_user_id": existing[0]} if existing else None)
 
             await update.effective_message.reply_text(
                 f"✅ <b>Telegram успешно привязан!</b>\n\n"
@@ -122,7 +169,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 parse_mode="HTML",
             )
         except Exception as e:
-            logger.error("Ошибка при обработке привязки: %s", e)
+            if not isinstance(e, DatabaseError):
+                logger.error("Ошибка при обработке привязки: %s", type(e).__name__)
             await update.effective_message.reply_text("❌ Внутренняя ошибка при привязке. Попробуйте позже.")
         return
 
@@ -199,13 +247,8 @@ async def cmd_recover_login(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             # Помечаем код использованным
             cursor.execute("UPDATE dbo.RecoveryCodes SET is_used = 1 WHERE recovery_id = ?", (recovery_id,))
 
-        AuditLogger.log(
-            "LOGIN_RECOVERED_VIA_TELEGRAM",
-            "SUCCESS",
-            f"Логин успешно сообщен пользователю в Telegram (chat_id: {chat_id})",
-            user_id=uid,
-            user_login=ulogin,
-        )
+        log_event("AUTH", "LOGIN_RECOVERED_VIA_TELEGRAM", result="SUCCESS", user=uid, actor_login=ulogin,
+                  message="Логин восстановлен через Telegram.", auth_method="telegram", source="bot")
 
         await update.effective_message.reply_text(
             f"🔐 <b>Восстановление логина</b>\n\n"
@@ -216,7 +259,8 @@ async def cmd_recover_login(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
 
     except Exception as e:
-        logger.error("Ошибка при восстановлении логина: %s", e)
+        if not isinstance(e, DatabaseError):
+            logger.error("Ошибка при восстановлении логина: %s", type(e).__name__)
         await update.effective_message.reply_text("❌ Внутренняя ошибка сервера при обработке запроса.")
 
 
@@ -280,22 +324,25 @@ async def handle_challenge_callback(update: Update, context: ContextTypes.DEFAUL
                 """
                 UPDATE dbo.LoginChallenges
                 SET status = ?, resolved_at = SYSUTCDATETIME()
-                WHERE challenge_id = ?;
+                WHERE challenge_id = ? AND status = 'pending' AND expires_at > SYSUTCDATETIME();
                 """,
                 (new_status, cid),
             )
+            if cursor.rowcount != 1:
+                await query.answer("Запрос уже обработан или просрочен.")
+                return
 
         if new_status == "approved":
-            log_auth_event("2FA_CONFIRMED", user=ulogin, message="Вход подтвержден пользователем в Telegram", auth_method="telegram", source="bot")
-            AuditLogger.log("2FA_APPROVED", "SUCCESS", "Вход подтвержден пользователем в Telegram", user_id=uid, user_login=ulogin)
+            log_event("AUTH", "2FA_CONFIRMED", "INFO", "SUCCESS", user=uid, actor_login=ulogin,
+                      message="Вход подтверждён в Telegram.", auth_method="telegram", source="bot")
             await query.edit_message_text(
                 "✅ <b>Вход успешно подтвержден!</b>\n\n"
                 "Вы предоставили доступ в систему «Аптека». Окно приложения разблокировано.",
                 parse_mode="HTML",
             )
         else:
-            log_auth_event("2FA_DENIED", user=ulogin, message="Вход отклонен пользователем в Telegram", level=logging.WARNING, result="FAILURE", auth_method="telegram", source="bot")
-            AuditLogger.log("2FA_DENIED", "WARNING", "Вход отклонен пользователем в Telegram", user_id=uid, user_login=ulogin)
+            log_event("AUTH", "2FA_DENIED", "WARNING", "FAILURE", user=uid, actor_login=ulogin,
+                      message="Вход отклонён в Telegram.", auth_method="telegram", source="bot")
             await query.edit_message_text(
                 "❌ <b>Попытка входа отклонена!</b>\n\n"
                 "Доступ заблокирован. Если эту попытку совершали не вы, немедленно смените пароль!",
@@ -303,7 +350,8 @@ async def handle_challenge_callback(update: Update, context: ContextTypes.DEFAUL
             )
 
     except Exception as e:
-        logger.error("Ошибка при обработке кнопки 2FA: %s", e)
+        if not isinstance(e, DatabaseError):
+            logger.error("Ошибка при обработке кнопки 2FA: %s", type(e).__name__)
         await query.edit_message_text("❌ Внутренняя ошибка обработки ответа.")
 
 
@@ -360,7 +408,7 @@ async def background_poller(app: Application) -> None:
                             (cid,),
                         )
                     except Exception as send_err:
-                        logger.error("Не удалось отправить 2FA сообщение в chat_id %s: %s", chat_id, send_err)
+                        logger.error("Не удалось отправить запрос 2FA: %s", type(send_err).__name__)
 
                 # 2. Неотправленные коды восстановления пароля
                 cursor.execute(
@@ -395,47 +443,39 @@ async def background_poller(app: Application) -> None:
                             (rec_id,),
                         )
                     except Exception as send_err:
-                        logger.error("Не удалось отправить код восстановления в chat_id %s: %s", chat_id, send_err)
+                        logger.error("Не удалось отправить сообщение восстановления: %s", type(send_err).__name__)
 
-                # 3. Автоматическое погашение просроченных челленджей
-                cursor.execute(
-                    """
-                    SELECT c.challenge_id, u.login, u.user_id
+                cursor.execute("""
+                    UPDATE c SET status = 'expired'
+                    OUTPUT INSERTED.user_id, u.login
                     FROM dbo.LoginChallenges c
                     JOIN dbo.Users u ON c.user_id = u.user_id
                     WHERE c.status = 'pending' AND c.expires_at <= SYSUTCDATETIME();
-                    """
-                )
+                """)
                 expired_challenges = cursor.fetchall()
-                for exp_c in expired_challenges:
-                    _, exp_login, exp_uid = exp_c
-                    log_auth_event(
-                        "2FA_EXPIRED",
-                        user=exp_login,
-                        message="Истек 2-минутный срок ожидания подтверждения 2FA",
-                        level=logging.WARNING,
-                        result="FAILURE",
-                        auth_method="telegram",
-                        source="bot",
-                    )
 
-                cursor.execute(
-                    """
-                    UPDATE dbo.LoginChallenges
-                    SET status = 'expired'
-                    WHERE status = 'pending' AND expires_at <= SYSUTCDATETIME();
-                    """
-                )
+            for exp_uid, exp_login in expired_challenges:
+                log_event("AUTH", "2FA_EXPIRED", "WARNING", "FAILURE", user=exp_uid, actor_login=exp_login,
+                          message="Истёк срок подтверждения 2FA.", auth_method="telegram", source="bot")
 
         except Exception as poll_err:
-            logger.error("Ошибка в цикле поллера Telegram-бота: %s", poll_err)
+            if not isinstance(poll_err, DatabaseError):
+                logger.error("Ошибка в цикле поллера Telegram-бота: %s", type(poll_err).__name__)
 
         await asyncio.sleep(1.5)
+
+
+async def _replay_events() -> None:
+    while True:
+        await asyncio.to_thread(flush_fallback_events)
+        await asyncio.sleep(30)
 
 
 async def post_init(application: Application) -> None:
     """Хук инициализации приложения Telegram: запуск фонового поллера БД."""
     asyncio.create_task(background_poller(application))
+    if __name__ == "__main__":
+        asyncio.create_task(_replay_events())
     bot_info = await application.bot.get_me()
     logger.info("Бот успешно авторизован в Telegram: @%s (ID: %s)", bot_info.username, bot_info.id)
 
@@ -449,9 +489,16 @@ def main() -> None:
         )
         sys.exit(1)
 
+    while True:
+        with _polling_lock(token) as acquired:
+            if acquired:
+                _run_polling(token)
+                return
+        time.sleep(3)
+
+
+def _run_polling(token: str) -> None:
     proxy = config.telegram_proxy
-    if proxy:
-        logger.info("Используется прокси для Telegram: %s", proxy)
 
     request = HTTPXRequest(
         connect_timeout=30.0,
@@ -469,12 +516,8 @@ def main() -> None:
         .build()
     )
 
-    async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-        log_app_event("BOT_ERROR", message=f"Ошибка в Telegram-боте: {context.error}", level=logging.ERROR, exc_info=context.error, source="bot")
-        logger.error("Ошибка Telegram-бота: %s", context.error, exc_info=context.error)
-
     # Регистрация обработчиков
-    app.add_error_handler(on_error)
+    app.add_error_handler(_polling_error_handler())
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("recover_login", cmd_recover_login))
     app.add_handler(CallbackQueryHandler(handle_challenge_callback))
@@ -482,15 +525,13 @@ def main() -> None:
     log_app_event("BOT_START", message="Запуск процесса Telegram-бота 2FA", source="bot")
     logger.info("Запуск поллинга Telegram-бота...")
     try:
-        app.run_polling(drop_pending_updates=True)
+        signal_options = {} if threading.current_thread() is threading.main_thread() else {"stop_signals": None}
+        app.run_polling(drop_pending_updates=False, **signal_options)
     finally:
         log_app_event("BOT_STOP", message="Остановка процесса Telegram-бота 2FA", source="bot")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (KeyboardInterrupt, SystemExit):
-        log_app_event("BOT_STOP", message="Процесс бота завершен по сигналу прерывания", source="bot")
-        logger.info("Процесс бота завершен.")
-
+    setup_logging(prefix="bot_")
+    install_global_excepthook(source="bot")
+    main()

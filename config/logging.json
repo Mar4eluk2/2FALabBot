@@ -74,27 +74,27 @@
   "loggers": {
     "auth": {
       "level": "INFO",
-      "handlers": [],
+      "handlers": ["auth_file", "error_file"],
       "propagate": false
     },
     "access": {
       "level": "INFO",
-      "handlers": [],
+      "handlers": ["access_file", "error_file"],
       "propagate": false
     },
     "db": {
       "level": "INFO",
-      "handlers": [],
+      "handlers": ["db_file", "error_file"],
       "propagate": false
     },
     "app": {
       "level": "INFO",
-      "handlers": [],
+      "handlers": ["app_file", "error_file"],
       "propagate": false
     }
   },
   "root": {
     "level": "WARNING",
-    "handlers": []
+    "handlers": ["error_file"]
   }
 }

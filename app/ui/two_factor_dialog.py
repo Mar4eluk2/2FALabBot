@@ -10,6 +10,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from app.services.auth_service import AuthService
+from app.services.event_log_service import log_event
 from app.services import UserSession
 
 
@@ -137,6 +138,8 @@ class TwoFactorDialog(ctk.CTkToplevel):
         self.after(1200, self._poll)
 
     def _handle_success(self, session: UserSession) -> None:
+        log_event("AUTH", "LOGIN_SUCCESS", result="SUCCESS", user=session, auth_method="telegram",
+                  message="Вход выполнен после подтверждения 2FA.")
         self.destroy()
         self.on_success(session)
 

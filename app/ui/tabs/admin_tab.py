@@ -275,7 +275,8 @@ class AdminTab(ctk.CTkFrame):
                 f"Изменено: {len(rep.get('modified', []))}\n"
                 f"Отсутствует: {len(rep.get('missing', []))}\n"
                 f"Новых (не в эталоне): {len(rep.get('added', []))}\n"
-                f"Целостность последовательности EventLog (разрывы): {seq.get('gaps', 0)}"
+                + ("Проверка нумерации EventLog недоступна." if "error_type" in seq else
+                   f"Пропусков в нумерации EventLog: {seq.get('gaps', 0)}")
             )
             if ok:
                 messagebox.showinfo("Контроль целостности: НОРМА", f"✅ Нарушений целостности не обнаружено.\n\n{msg}")

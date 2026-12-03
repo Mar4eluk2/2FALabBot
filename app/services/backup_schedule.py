@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
@@ -14,11 +15,13 @@ from threading import Event, Thread
 from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED
 
+from app.config import config
 from app.security.backup_crypto import encrypted_writer, state_directory
 from app.services import ServiceError, UserSession
-from app.services.backup_service import BackupService
-from app.services.event_log_service import log_event
-from app.services.sql_audit import BATCH_SIZE, import_sql_audit
+from app.services.backup_service import BackupService, _database_operation
+from app.services.event_backup import MAX_RETENTION_DAYS, archive_expired_events
+from app.services.event_log_service import flush_fallback_events, log_event
+from app.services.sql_audit import BATCH_SIZE, import_sql_audit, update_import_status
 
 logger = logging.getLogger(__name__)
 FROZEN = getattr(sys, "frozen", False)
@@ -33,6 +36,11 @@ def _settings_path() -> Path:
     return state_directory() / f"schedule-{DEPLOYMENT}.json"
 
 
+def _retention_path() -> Path:
+    database = sha256(f"{config.db_server}/{config.db_name}".casefold().encode()).hexdigest()[:12]
+    return state_directory() / f"event-retention-{DEPLOYMENT}-{database}.json"
+
+
 def read_schedule() -> dict:
     try:
         return json.loads(_settings_path().read_text(encoding="utf-8"))
@@ -41,7 +49,10 @@ def read_schedule() -> dict:
 
 
 def _write_schedule(settings: dict) -> None:
-    path = _settings_path()
+    _write_settings(_settings_path(), settings)
+
+
+def _write_settings(path: Path, settings: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False) as output:
         temporary = Path(output.name)
@@ -114,6 +125,65 @@ def configure_schedule(caller: UserSession, intervals: dict[str, int]) -> None:
               message="Изменено расписание резервного копирования.", details={"interval_hours": intervals})
 
 
+def _retention_settings() -> dict:
+    try:
+        settings = json.loads(_retention_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"days": 0}
+    days = settings.get("days") if isinstance(settings, dict) else None
+    if type(days) is not int or not 0 <= days <= MAX_RETENTION_DAYS:
+        raise ServiceError("Некорректный срок хранения журнала.")
+    return settings
+
+
+def read_event_retention() -> int:
+    return _retention_settings()["days"]
+
+
+def configure_event_retention(caller: UserSession, days: int) -> None:
+    BackupService._assert_admin(caller)
+    if type(days) is not int or not 0 <= days <= MAX_RETENTION_DAYS:
+        raise ServiceError(f"Укажите срок хранения от 0 до {MAX_RETENTION_DAYS} суток.")
+    with _worker_lock() as acquired:
+        if not acquired:
+            raise ServiceError("Выполняется резервное копирование или архивирование журнала. Повторите позже.")
+        if days:
+            _register_windows_task()
+        _write_settings(_retention_path(), {"days": days})
+    log_event("BACKUP", "EVENT_RETENTION_CHANGED", result="SUCCESS", user=caller,
+              message="Изменён срок хранения журнала событий.", details={"days": days})
+
+
+def run_event_retention() -> None:
+    if not _retention_path().is_file():
+        return
+    with _worker_lock() as acquired:
+        if not acquired:
+            return
+        settings = _retention_settings()
+        days = settings["days"]
+        if not days:
+            return
+        path = _retention_path()
+        now = datetime.now(timezone.utc).timestamp()
+        if settings.get("retry_after", 0) > now:
+            return
+        try:
+            with _database_operation():
+                result = archive_expired_events(BackupService._get_backup_directory(), days)
+        except Exception as exc:
+            _write_settings(path, {"days": days, "retry_after": now + 300})
+            log_event("BACKUP", "EVENT_ARCHIVE_FAILED", "ERROR", "FAILURE",
+                      message="Не удалось архивировать просроченные события.",
+                      details={"error_type": type(exc).__name__, "days": days})
+        else:
+            if result is not None:
+                archive, count = result
+                log_event("BACKUP", "EVENT_ARCHIVE_CREATED", result="SUCCESS",
+                          message="Просроченные события перемещены в зашифрованный архив.",
+                          details={"file_name": archive.name, "events": count, "days": days})
+
+
 def create_application_backup(run_id: str, caller: UserSession | None = None) -> Path:
     if caller is not None:
         BackupService._assert_admin(caller)
@@ -160,9 +230,8 @@ def run_due_backups() -> None:
                         create_application_backup(run_id)
             except Exception as exc:
                 failed = True
-                logger.error("Ошибка автоматического резервного копирования: %s", exc)
                 log_event("BACKUP", "AUTO_BACKUP_FAILED", "ERROR", "FAILURE", message="Автоматическая копия не завершена.",
-                          details={"scope": job, "run_id": run_id})
+                          details={"scope": job, "run_id": run_id, "error_type": type(exc).__name__})
             if failed:
                 entry["due"] = now.timestamp() + 300
             else:
@@ -172,13 +241,42 @@ def run_due_backups() -> None:
 
 
 def run_maintenance() -> None:
+    flush_fallback_events()
+    run_sql_audit_import()
+    try:
+        run_event_retention()
+    except (OSError, ValueError, KeyError, TypeError, ServiceError) as exc:
+        logger.error("Не удалось прочитать или сохранить настройки срока хранения журнала: %s", type(exc).__name__)
+    run_due_backups()
+
+
+def run_sql_audit_import() -> None:
+    last_successful = None
+    error_type = None
     try:
         for _ in range(10):
-            if import_sql_audit() < BATCH_SIZE:
+            imported = import_sql_audit()
+            if imported is None:
+                break
+            last_successful = datetime.now(timezone.utc)
+            if imported < BATCH_SIZE:
                 break
     except Exception as exc:
-        logger.warning("Не удалось прочитать SQL Server Audit: %s", exc)
-    run_due_backups()
+        error_type = type(exc).__name__
+
+    if last_successful is None and error_type is None:
+        return
+    try:
+        changed = update_import_status(failed=error_type is not None, successful_at=last_successful)
+    except (OSError, sqlite3.Error) as exc:
+        logger.error("Не удалось сохранить статус SQL Server Audit: %s", type(exc).__name__)
+        return
+    if changed and error_type is not None:
+        log_event("SYSTEM", "SQL_AUDIT_IMPORT_FAILED", "WARNING", "FAILURE",
+                  message="Не удалось импортировать SQL Server Audit.", details={"error_type": error_type})
+    elif changed:
+        log_event("SYSTEM", "SQL_AUDIT_IMPORT_RECOVERED", result="SUCCESS",
+                  message="Импорт SQL Server Audit восстановлен.")
 
 
 @contextmanager

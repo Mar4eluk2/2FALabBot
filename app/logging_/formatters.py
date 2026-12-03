@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import time
 
+from app.logging_.filters import mask_string
+
 
 def sanitize_value(val: object) -> str:
     """Очищает строку от символов перевода строки и возвращает нормализованную строку."""
@@ -61,7 +63,7 @@ class StructuredLineFormatter(logging.Formatter):
             cleaned_stack = sanitize_value(self.formatStack(record.stack_info))
             msg = f"{msg} | stack: {cleaned_stack}"
 
-        clean_msg = sanitize_value(msg)
+        clean_msg = sanitize_value(mask_string(msg))
 
         # Формат: YYYY-MM-DD HH:MM:SS | LEVEL | LOGGER | EVENT_CODE | user=<логин или -> | message
         line = f"{record_time} | {level_name} | {logger_name} | {event_code} | user={user} | {clean_msg}"

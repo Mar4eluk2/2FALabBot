@@ -28,7 +28,6 @@ logger = logging.getLogger("app")
 
 def run_telegram_bot_thread() -> None:
     """Запуск Telegram-бота в отдельном потоке с собственным циклом событий asyncio."""
-    logger.info("Инициализация фонового потока Telegram-бота...")
     try:
         import asyncio
         from bot.main import main as bot_main
@@ -38,7 +37,8 @@ def run_telegram_bot_thread() -> None:
         asyncio.set_event_loop(loop)
         bot_main()
     except Exception as e:
-        logger.error("Ошибка в работе Telegram-бота: %s", e)
+        log_app_event("BOT_ERROR", message="Ошибка фонового Telegram-бота.",
+                      level=logging.ERROR, exc_info=e, source="bot")
 
 
 def main() -> None:
@@ -64,7 +64,6 @@ def main() -> None:
         return
 
     log_app_event("APP_START", message="Запуск приложения ИС «Аптека»")
-    logger.info("Запуск ИС «Аптека»...")
 
     # Контроль целостности ПО и последовательности журнала при запуске
     try:
@@ -91,8 +90,7 @@ def main() -> None:
             gui_app = AuthWindow()
             gui_app.mainloop()
     except Exception as e:
-        log_app_event("UNHANDLED_EXCEPTION", message=f"Критическая ошибка GUI: {e}", level=logging.CRITICAL, exc_info=e)
-        logger.critical("Критическая ошибка GUI: %s", e)
+        log_app_event("UNHANDLED_EXCEPTION", message="Критическая ошибка GUI.", level=logging.CRITICAL, exc_info=e)
         sys.exit(1)
     finally:
         log_app_event("APP_STOP", message="Завершение работы приложения ИС «Аптека»")

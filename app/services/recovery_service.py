@@ -10,10 +10,9 @@
 from __future__ import annotations
 
 import datetime
-import logging
 from app.db.connection import get_cursor
 from app.db.audit import AuditLogger
-from app.logging_ import log_auth_event
+from app.services.event_log_service import log_event
 from app.security.hashing import hash_password
 from app.security.passwords import validate_password
 from app.security.tokens import (
@@ -66,21 +65,8 @@ class RecoveryService:
                         (uid, c_hash, code, expires_at),
                     )
 
-                    log_auth_event("PASSWORD_RECOVERY_REQUESTED", user=login, message="Запрошен сброс пароля")
-                    AuditLogger.log(
-                        "PASSWORD_RECOVERY_REQUESTED",
-                        "INFO",
-                        "Запрошен код для сброса пароля",
-                        user_id=uid,
-                        user_login=login,
-                    )
-            else:
-                log_auth_event("PASSWORD_RECOVERY_REQUESTED", user=login, message="Запрос сброса пароля (пользователь не найден)", level=logging.WARNING)
-                AuditLogger.log(
-                    "PASSWORD_RECOVERY_REQUESTED_UNKNOWN_USER",
-                    "INFO",
-                    f"Запрос сброса пароля для несуществующего логина: {login}",
-                )
+        log_event("AUTH", "PASSWORD_RECOVERY_REQUESTED", actor_login=login, auth_method="telegram",
+                  message="Запрошен сброс пароля.")
 
         # Единый нейтральный ответ против перечисления пользователей (CWE-204)
         return (
@@ -155,14 +141,8 @@ class RecoveryService:
                 (recovery_id,),
             )
 
-        log_auth_event("PASSWORD_CHANGED", user=login, message="Пароль успешно сброшен и обновлен")
-        AuditLogger.log(
-            "PASSWORD_RESET_SUCCESS",
-            "SUCCESS",
-            "Пароль успешно сброшен и обновлен",
-            user_id=uid,
-            user_login=login,
-        )
+        log_event("AUTH", "PASSWORD_CHANGED", result="SUCCESS", user=uid, actor_login=login,
+                  auth_method="telegram", message="Пароль изменён после восстановления.")
 
     @staticmethod
     def generate_login_recovery_token() -> tuple[str, datetime.datetime]:
@@ -184,10 +164,6 @@ class RecoveryService:
                 (c_hash, expires_at),
             )
 
-        log_auth_event("LOGIN_RECOVERY_REQUESTED", user="-", message="Сгенерирован токен для восстановления логина через Telegram")
-        AuditLogger.log(
-            "LOGIN_RECOVERY_TOKEN_GENERATED",
-            "INFO",
-            "Сгенерирован токен для восстановления логина через Telegram-бот",
-        )
+        log_event("AUTH", "LOGIN_RECOVERY_REQUESTED", result="SUCCESS", auth_method="telegram",
+                  message="Запрошено восстановление логина.")
         return code, expires_at

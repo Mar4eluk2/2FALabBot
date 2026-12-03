@@ -10,11 +10,13 @@
 from __future__ import annotations
 
 import datetime
+import sqlite3
 from tkinter import ttk, messagebox
 import customtkinter as ctk
 
 from app.services import UserSession
-from app.services.event_log_service import EventLogService, ALLOWED_SORT_COLUMNS
+from app.services import sql_audit
+from app.services.event_log_service import EventLogService, ALLOWED_SORT_COLUMNS, fallback_status
 from app.ui.formatting import utc_to_local_str
 
 
@@ -31,7 +33,6 @@ class EventLogTab(ctk.CTkFrame):
         self.sort_dir = "DESC"
 
         self._build_ui()
-        self.refresh_logs()
 
     def _build_ui(self) -> None:
         # 1. Верхняя панель фильтров
@@ -175,6 +176,32 @@ class EventLogTab(ctk.CTkFrame):
         )
         self.lbl_sort_info.pack(side="right", padx=15, pady=8)
 
+        self.lbl_pipeline = ctk.CTkLabel(self, text="", anchor="w")
+        self.lbl_pipeline.pack(fill="x", padx=15, pady=(0, 5))
+
+    def _refresh_pipeline_status(self) -> None:
+        try:
+            status = fallback_status()
+            count = status["pending_files"] + status["in_memory"]
+            queue = f"Очередь: {count}"
+            if status["oldest"] is not None:
+                minutes = max(0, int((datetime.datetime.now(datetime.timezone.utc) - status["oldest"]).total_seconds() // 60))
+                queue += f", старейшая запись: {minutes} мин"
+            if status["quarantined"]:
+                queue += f", карантин: {status['quarantined']}"
+            if status["error"]:
+                queue += f" · {status['error']}"
+        except OSError:
+            queue = "Состояние аварийной очереди недоступно"
+        try:
+            last, failed = sql_audit.read_import_status()
+            imported = f"SQL Audit: {last:%Y-%m-%d %H:%M:%S} UTC" if last else "SQL Audit: ожидание успешного импорта"
+            if failed:
+                imported += ", ошибка импорта"
+        except (OSError, sqlite3.Error, ValueError):
+            imported = "SQL Audit: состояние недоступно"
+        self.lbl_pipeline.configure(text=f"{queue} · {imported}")
+
     def _parse_filter_times(self) -> tuple[datetime.datetime | None, datetime.datetime | None]:
         """Парсит дату/время из полей ввода (местное время) и переводит в UTC для запроса к БД."""
         t_from_str = self.entry_time_from.get().strip()
@@ -214,13 +241,14 @@ class EventLogTab(ctk.CTkFrame):
 
         return t_from, t_to
 
-    def refresh_logs(self) -> None:
+    def refresh_logs(self) -> bool:
         """Загружает страницу событий из БД."""
+        self._refresh_pipeline_status()
         t_from, t_to = self._parse_filter_times()
         if t_from is None and self.entry_time_from.get().strip():
-            return
+            return False
         if t_to is None and self.entry_time_to.get().strip():
-            return
+            return False
 
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -272,9 +300,11 @@ class EventLogTab(ctk.CTkFrame):
 
             self.btn_prev.configure(state="normal" if self.current_page > 1 else "disabled")
             self.btn_next.configure(state="normal" if self.current_page < total_pages else "disabled")
+            return True
 
-        except Exception as e:
-            messagebox.showerror("Ошибка загрузки", f"Не удалось загрузить журнал событий:\n{e}")
+        except Exception:
+            messagebox.showerror("Ошибка загрузки", "Не удалось загрузить журнал событий.")
+            return False
 
     def _on_sort_click(self, column_field: str) -> None:
         """Обработка клика по заголовку для сортировки."""

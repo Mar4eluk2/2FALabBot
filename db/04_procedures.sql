@@ -99,11 +99,12 @@ BEGIN
         SET total_amount = @calculated_total
         WHERE sale_id = @sale_id;
 
-        INSERT INTO dbo.EventLog (user_id, actor_login, category, event_code, result, message)
+        INSERT INTO dbo.EventLog (user_id, actor_login, category, level, event_code, result, message)
         VALUES (
             @pharmacist_id,
             (SELECT login FROM dbo.Users WHERE user_id=@pharmacist_id),
             N'DATA',
+            N'INFO',
             N'SALE_COMPLETED',
             N'SUCCESS',
             LEFT(CONCAT(N'Продажа #', @sale_id, N', препарат: ', @medicine_name, N', кол-во: ', @quantity, N', сумма: ', @calculated_total), 500)
@@ -135,6 +136,7 @@ CREATE OR ALTER PROCEDURE dbo.sp_RestockMedicine
 AS
 BEGIN
     SET NOCOUNT ON;
+    SET XACT_ABORT ON;
 
     IF @quantity <= 0
     BEGIN
@@ -166,21 +168,30 @@ BEGIN
         RETURN;
     END
 
-    INSERT INTO dbo.StockBatches (medicine_id, supplier_id, batch_number, quantity, unit_price, manufacture_date, expiry_date)
-    VALUES (@medicine_id, @supplier_id, @batch_number, @quantity, @unit_price, @manufacture_date, @expiry_date);
+    BEGIN TRANSACTION;
+    BEGIN TRY
+        INSERT INTO dbo.StockBatches (medicine_id, supplier_id, batch_number, quantity, unit_price, manufacture_date, expiry_date)
+        VALUES (@medicine_id, @supplier_id, @batch_number, @quantity, @unit_price, @manufacture_date, @expiry_date);
 
-    SET @batch_id = SCOPE_IDENTITY();
+        SET @batch_id = SCOPE_IDENTITY();
 
-    -- Логирование в аудит
-    INSERT INTO dbo.EventLog (user_id, actor_login, category, event_code, result, message)
-    VALUES (
-        @performed_by,
-        (SELECT login FROM dbo.Users WHERE user_id=@performed_by),
-        N'DATA',
-        N'STOCK_RESTOCKED',
-        N'SUCCESS',
-        CONCAT(N'Приход партии #', @batch_id, N' (№ ', @batch_number, N'), препарат ID: ', @medicine_id, N', кол-во: ', @quantity)
-    );
+        INSERT INTO dbo.EventLog (user_id, actor_login, category, level, event_code, result, message)
+        VALUES (
+            @performed_by,
+            (SELECT login FROM dbo.Users WHERE user_id=@performed_by),
+            N'DATA',
+            N'INFO',
+            N'STOCK_RESTOCKED',
+            N'SUCCESS',
+            CONCAT(N'Приход партии #', @batch_id, N' (№ ', @batch_number, N'), препарат ID: ', @medicine_id, N', кол-во: ', @quantity)
+        );
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
 END;
 GO
 
@@ -218,9 +229,7 @@ BEGIN
     END
 
     DECLARE @old_status NVARCHAR(20);
-    DECLARE @user_login NVARCHAR(100);
-
-    SELECT @old_status = status, @user_login = login
+    SELECT @old_status = status
     FROM dbo.Users
     WHERE user_id = @target_user_id;
 
@@ -232,15 +241,19 @@ BEGIN
         updated_at = SYSUTCDATETIME()
     WHERE user_id = @target_user_id;
 
-    INSERT INTO dbo.EventLog (user_id, actor_login, category, event_code, result, message)
+    INSERT INTO dbo.EventLog (user_id, actor_login, category, level, event_code, result, message, details)
     VALUES (
         @admin_user_id,
         (SELECT login FROM dbo.Users WHERE user_id=@admin_user_id),
         N'ACCESS',
-        N'USER_STATUS_CHANGED',
+        N'INFO',
+        CASE @new_status WHEN N'approved' THEN N'REGISTER_APPROVED'
+                         WHEN N'rejected' THEN N'REGISTER_REJECTED'
+                         ELSE N'USER_STATUS_CHANGED' END,
         N'SUCCESS',
-        CONCAT(N'Статус пользователя [', @user_login, N'] изменен с [', @old_status, N'] на [', @new_status, 
-               CASE WHEN @new_role_id IS NOT NULL THEN CONCAT(N'], новая роль ID: ', @new_role_id) ELSE N']' END)
+        N'Администратор изменил статус учётной записи.',
+        (SELECT @target_user_id AS target_user_id, @old_status AS old_status, @new_status AS new_status,
+                @new_role_id AS new_role_id FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)
     );
 END;
 GO

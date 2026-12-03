@@ -49,7 +49,7 @@ def verify_password(hash_value: str, password: str) -> bool:
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
     except Exception as e:
-        logger.warning("Неожиданная ошибка при верификации пароля: %s", e)
+        logger.warning("Неожиданная ошибка при верификации пароля: %s", type(e).__name__)
         return False
 
 

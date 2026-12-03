@@ -13,14 +13,20 @@ from __future__ import annotations
 import json
 import logging
 import logging.config
-import os
 import sys
 import traceback
 from pathlib import Path
 from typing import Any
 
 from app.logging_.filters import SecretMaskingFilter
-from app.logging_.formatters import StructuredLineFormatter
+
+_file_handlers: list[tuple[logging.Logger, logging.Handler]] = []
+
+
+def _exception_details(exc_type, exc_traceback) -> dict[str, str]:
+    stack = traceback.extract_tb(exc_traceback)
+    frames = "\n".join(f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}" for frame in stack)
+    return {"exception_type": exc_type.__name__, "traceback": frames[-2000:]}
 
 # Логгеры по типам подсистем
 auth_logger = logging.getLogger("auth")
@@ -34,7 +40,7 @@ class DatabaseLogHandler(logging.Handler):
     Пользовательский обработчик logging.Handler, записывающий события в dbo.EventLog.
     """
     def __init__(self, default_category: str = "SYSTEM", source: str = "app"):
-        super().__init__()
+        super().__init__(level=logging.WARNING)
         self.default_category = default_category
         self.source = source
         self.addFilter(SecretMaskingFilter())
@@ -42,7 +48,7 @@ class DatabaseLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             # Избегаем рекурсии, если внутри pyodbc или логгера происходит запись
-            if record.name.startswith("app.services.event_log_service") or record.name.startswith("app.db.connection"):
+            if record.name.split(".")[0] not in {"app", "auth", "access", "db"}:
                 return
 
             from app.services.event_log_service import _local_state, log_event
@@ -80,16 +86,16 @@ class DatabaseLogHandler(logging.Handler):
 
             details: dict[str, Any] = {}
             if record.exc_info:
-                exc_type, exc_val, exc_tb = record.exc_info
-                details["exception_type"] = exc_type.__name__ if exc_type else "Exception"
-                details["exception_message"] = str(exc_val)
-                details["traceback"] = "".join(traceback.format_exception(*record.exc_info))[-2000:]
+                exc_type, _, exc_tb = record.exc_info
+                details.update(_exception_details(exc_type or Exception, exc_tb))
 
             custom_details = getattr(record, "details", None)
             if isinstance(custom_details, dict):
                 details.update(custom_details)
 
-            result = "FAILURE" if record.levelno >= logging.ERROR else "SUCCESS"
+            result = getattr(record, "result", None)
+            if result is None and record.levelno >= logging.ERROR:
+                result = "FAILURE"
 
             log_event(
                 category=cat,
@@ -99,10 +105,11 @@ class DatabaseLogHandler(logging.Handler):
                 user=user,
                 message=msg,
                 details=details if details else None,
-                source=self.source,
+                source="bot" if record.name == "app.bot" else self.source,
             )
         except Exception:
-            self.handleError(record)
+            if sys.stderr is not None:
+                sys.stderr.write("EventLog: ошибка обработки диагностического события.\n")
 
 
 def get_default_config(log_dir: str = "logs", prefix: str = "") -> dict[str, Any]:
@@ -234,76 +241,48 @@ def setup_logging(
     log_dir: str = "logs",
     prefix: str = "",
 ) -> None:
-    """
-    Инициализирует подсистему протоколирования.
-    По умолчанию все события направляются в базу данных через DatabaseLogHandler.
-    Если файла конфига нет — применяется fallback на встроенную конфигурацию dictConfig.
-    Файловые обработчики включаются, если в config/logging.json установлен file_logging_enabled=True,
-    либо при fallback-режиме отсутствия файла конфигурации.
-    """
+    """Подключает аудит и файловую диагностику согласно конфигурации."""
     source = "bot" if prefix.startswith("bot") else "app"
-
     if getattr(sys, "frozen", False):
-        base_dir = Path(sys.executable).parent
-        log_dir = str(base_dir / log_dir)
-    os.makedirs(log_dir, exist_ok=True)
-
-    # Читаем конфигурационный файл
-    file_logging_enabled = False
+        log_dir = str(Path(sys.executable).parent / log_dir)
     cfg_file = _resolve_config_path(config_path)
-    if cfg_file.is_file():
+    file_config = None
+    try:
+        with cfg_file.open(encoding="utf-8") as config_file:
+            configured = json.load(config_file)
+        if configured.pop("file_logging_enabled", False):
+            for handler in configured["handlers"].values():
+                if "filename" in handler:
+                    handler["filename"] = str(Path(log_dir) / (prefix + Path(handler["filename"]).name))
+            file_config = configured
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        file_config = get_default_config(log_dir, prefix)
+
+    for logger, handler in _file_handlers:
+        logger.removeHandler(handler)
+        handler.close()
+    _file_handlers.clear()
+
+    if file_config is not None:
         try:
-            with open(cfg_file, "r", encoding="utf-8") as f:
-                raw_cfg = json.load(f)
-                file_logging_enabled = raw_cfg.get("file_logging_enabled", False)
-        except Exception as e:
-            sys.stderr.write(f"ПРЕДУПРЕЖДЕНИЕ: Ошибка чтения {config_path}: {e}\n")
-    else:
-        # Fallback: файл конфигурации отсутствует — применяем встроенную конфигурацию
-        file_logging_enabled = True
-        try:
-            def_cfg = get_default_config(log_dir=log_dir, prefix=prefix)
-            logging.config.dictConfig(def_cfg)
-        except Exception as e:
-            sys.stderr.write(f"Ошибка применения встроенного fallback конфига: {e}\n")
+            Path(log_dir).mkdir(parents=True, exist_ok=True)
+            logging.config.dictConfig(file_config)
+            for name in ("", *file_config.get("loggers", {})):
+                logger = logging.getLogger(name)
+                _file_handlers.extend((logger, handler) for handler in logger.handlers
+                                      if isinstance(handler, logging.FileHandler))
+        except (OSError, ValueError, TypeError):
+            if sys.stderr is not None:
+                sys.stderr.write("EventLog: не удалось настроить файловую диагностику.\n")
 
-    # Базовая настройка logging: добавляем DatabaseLogHandler
-    root_logger = logging.getLogger()
-    
-    # Проверяем, есть ли уже DatabaseLogHandler
-    has_db_handler = any(isinstance(h, DatabaseLogHandler) for h in root_logger.handlers)
-    if not has_db_handler:
-        db_handler = DatabaseLogHandler(default_category="SYSTEM", source=source)
-        root_logger.addHandler(db_handler)
-
-    # Также добавляем DatabaseLogHandler к именованным логгерам
-    for lg_name in ("auth", "access", "db", "app"):
-        lg = logging.getLogger(lg_name)
-        if not any(isinstance(h, DatabaseLogHandler) for h in lg.handlers):
-            lg.addHandler(DatabaseLogHandler(default_category=lg_name.upper(), source=source))
-
-    # Если файловое логирование явно включено в конфиге — подключаем файловые хэндлеры
-    if file_logging_enabled and cfg_file.is_file():
-        if getattr(sys, "frozen", False):
-            base_dir = Path(sys.executable).parent
-            log_dir = str(base_dir / log_dir)
-        os.makedirs(log_dir, exist_ok=True)
-
-        norm_log_dir = log_dir.replace("\\", "/")
-        formatter = StructuredLineFormatter()
-        mask_filter = SecretMaskingFilter()
-
-        from logging.handlers import RotatingFileHandler
-        file_handler = RotatingFileHandler(
-            filename=f"{norm_log_dir}/{prefix}app.log",
-            maxBytes=5 * 1024 * 1024,
-            backupCount=5,
-            encoding="utf-8",
-        )
-        file_handler.setLevel(logging.INFO)
-        file_handler.setFormatter(formatter)
-        file_handler.addFilter(mask_filter)
-        root_logger.addHandler(file_handler)
+    for name in ("", "app", "auth", "access", "db"):
+        logger = logging.getLogger(name)
+        for handler in list(logger.handlers):
+            if isinstance(handler, DatabaseLogHandler):
+                logger.removeHandler(handler)
+                handler.close()
+        if not name or not logger.propagate:
+            logger.addHandler(DatabaseLogHandler(source=source))
 
 
 def log_app_event(
@@ -322,14 +301,14 @@ def log_app_event(
 
     lvl_name = logging.getLevelName(level)
     if result is None:
-        result = "FAILURE" if level >= logging.ERROR else "SUCCESS"
+        result = "FAILURE" if level >= logging.ERROR else None
 
     d = dict(details or {})
     if exc_info:
         if isinstance(exc_info, tuple):
-            d["traceback"] = "".join(traceback.format_exception(*exc_info))[-2000:]
+            d.update(_exception_details(exc_info[0] or Exception, exc_info[2]))
         elif isinstance(exc_info, BaseException):
-            d["traceback"] = "".join(traceback.format_exception(type(exc_info), exc_info, exc_info.__traceback__))[-2000:]
+            d.update(_exception_details(type(exc_info), exc_info.__traceback__))
 
     log_event(
         category=category,
@@ -358,7 +337,7 @@ def log_auth_event(
 
     lvl_name = logging.getLevelName(level)
     if result is None:
-        result = "FAILURE" if level >= logging.ERROR else "SUCCESS"
+        result = "FAILURE" if level >= logging.ERROR else None
 
     log_event(
         category="AUTH",
@@ -378,7 +357,7 @@ def log_access_event(
     user: str,
     message: str,
     level: int = logging.WARNING,
-    result: str = "FAILURE",
+    result: str | None = "FAILURE",
     details: dict[str, Any] | None = None,
     source: str = "app",
 ) -> None:
@@ -413,15 +392,15 @@ def log_db_event(
 
     lvl_name = logging.getLevelName(level)
     if result is None:
-        result = "FAILURE" if level >= logging.ERROR else "SUCCESS"
+        result = "FAILURE" if level >= logging.ERROR else None
 
     cat = "DATA" if event_code in ("SALE_CREATED", "STOCK_REPLENISHED") else "SYSTEM"
     d = dict(details or {})
     if exc_info:
         if isinstance(exc_info, tuple):
-            d["traceback"] = "".join(traceback.format_exception(*exc_info))[-2000:]
+            d.update(_exception_details(exc_info[0] or Exception, exc_info[2]))
         elif isinstance(exc_info, BaseException):
-            d["traceback"] = "".join(traceback.format_exception(type(exc_info), exc_info, exc_info.__traceback__))[-2000:]
+            d.update(_exception_details(type(exc_info), exc_info.__traceback__))
 
     log_event(
         category=cat,
@@ -435,9 +414,11 @@ def log_db_event(
     )
 
 
-def install_global_excepthook() -> None:
+def install_global_excepthook(source: str = "app") -> None:
     """Устанавливает глобальный перехватчик необработанных исключений sys.excepthook."""
     original_excepthook = sys.excepthook
+    if getattr(original_excepthook, "_event_log_hook", False):
+        return
 
     def unhandled_handler(exc_type, exc_value, exc_traceback):
         if issubclass(exc_type, KeyboardInterrupt):
@@ -445,15 +426,18 @@ def install_global_excepthook() -> None:
             return
         log_app_event(
             event_code="UNHANDLED_EXCEPTION",
-            message=f"Необработанное исключение: {exc_type.__name__}: {exc_value}",
+            message=f"Необработанное исключение: {exc_type.__name__}.",
             user="-",
             level=logging.CRITICAL,
             exc_info=(exc_type, exc_value, exc_traceback),
             category="SYSTEM",
             result="FAILURE",
+            source=source,
         )
-        original_excepthook(exc_type, exc_value, exc_traceback)
+        if sys.stderr is not None:
+            sys.stderr.write("Необработанное исключение. Подробности в журнале событий.\n")
 
+    unhandled_handler._event_log_hook = True
     sys.excepthook = unhandled_handler
 
 
@@ -462,7 +446,7 @@ def attach_gui_exception_handler(root_widget: Any) -> None:
     def report_callback_exception(exc_type, exc_value, exc_traceback):
         log_app_event(
             event_code="UNHANDLED_EXCEPTION",
-            message=f"Ошибка в обработчике GUI: {exc_type.__name__}: {exc_value}",
+            message=f"Ошибка в обработчике GUI: {exc_type.__name__}.",
             user="-",
             level=logging.ERROR,
             exc_info=(exc_type, exc_value, exc_traceback),

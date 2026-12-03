@@ -11,7 +11,7 @@ from __future__ import annotations
 import datetime
 from typing import Any
 from app.db.connection import get_cursor
-from app.logging_ import log_access_event, log_db_event
+from app.logging_ import log_access_event
 from app.services import AccessDeniedError, ServiceError, UserSession
 
 
@@ -109,7 +109,10 @@ class PharmacyService:
         cls._assert_pharmacist_or_admin(caller)
 
         with get_cursor() as cursor:
-            cursor.execute("SELECT * FROM dbo.fn_GetExpiredBatches(NULL) ORDER BY expiry_date ASC;")
+            cursor.execute("""
+                SELECT * FROM dbo.fn_GetExpiredBatches(NULL)
+                WHERE quantity > 0 ORDER BY expiry_date, batch_id;
+            """)
             columns = [col[0] for col in cursor.description]
             return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
@@ -157,7 +160,6 @@ class PharmacyService:
                 ),
             )
             batch_id = cursor.fetchone()[0]
-            log_db_event("STOCK_REPLENISHED", message=f"Пополнение склада: партия batch_id={batch_id}, medicine_id={medicine_id}, qty={quantity}", user=caller.login)
             return batch_id
 
     @classmethod
@@ -188,7 +190,6 @@ class PharmacyService:
                 (caller.user_id, customer_id, batch_id, quantity),
             )
             sale_id = cursor.fetchone()[0]
-            log_db_event("SALE_CREATED", message=f"Оформлена продажа sale_id={sale_id}, партия batch_id={batch_id}, qty={quantity}", user=caller.login)
             return sale_id
 
     @staticmethod
@@ -381,8 +382,8 @@ class PharmacyService:
             level="INFO",
             result="SUCCESS",
             user=caller,
-            message=f"Добавлен поставщик: {name} (ID={sup_id})",
-            details={"supplier_id": sup_id, "name": name, "phone": phone, "email": email},
+            message="Создана карточка.",
+            details={"supplier_id": sup_id},
         )
         return sup_id
 
@@ -410,8 +411,9 @@ class PharmacyService:
             level="INFO",
             result="SUCCESS",
             user=caller,
-            message=f"Обновлен поставщик: {name} (ID={supplier_id})",
-            details={"supplier_id": supplier_id, "old": old_data, "new": new_data},
+            message="Изменена карточка.",
+            details={"supplier_id": supplier_id, "changed_fields":
+                     [field for field in new_data if old_data[field] != new_data[field]]},
         )
 
     @classmethod
@@ -420,9 +422,6 @@ class PharmacyService:
         from app.services.event_log_service import log_event
 
         with get_cursor() as cursor:
-            cursor.execute("SELECT name FROM dbo.Suppliers WHERE supplier_id = ?", (supplier_id,))
-            row = cursor.fetchone()
-            name = row[0] if row else "Unknown"
             cursor.execute("DELETE FROM dbo.Suppliers WHERE supplier_id = ?", (supplier_id,))
 
         log_event(
@@ -431,8 +430,8 @@ class PharmacyService:
             level="WARNING",
             result="SUCCESS",
             user=caller,
-            message=f"Удален поставщик: {name} (ID={supplier_id})",
-            details={"supplier_id": supplier_id, "name": name},
+            message="Удалена карточка.",
+            details={"supplier_id": supplier_id},
         )
 
     @classmethod
@@ -453,8 +452,8 @@ class PharmacyService:
             level="INFO",
             result="SUCCESS",
             user=caller,
-            message=f"Зарегистрирован покупатель: {full_name} (ID={cust_id})",
-            details={"customer_id": cust_id, "full_name": full_name, "discount_rate": discount_rate},
+            message="Создана карточка.",
+            details={"customer_id": cust_id},
         )
         return cust_id
 
@@ -482,8 +481,9 @@ class PharmacyService:
             level="INFO",
             result="SUCCESS",
             user=caller,
-            message=f"Обновлен покупатель: {full_name} (ID={customer_id})",
-            details={"customer_id": customer_id, "old": old_data, "new": new_data},
+            message="Изменена карточка.",
+            details={"customer_id": customer_id, "changed_fields":
+                     [field for field in new_data if old_data[field] != new_data[field]]},
         )
 
     @classmethod
@@ -492,9 +492,6 @@ class PharmacyService:
         from app.services.event_log_service import log_event
 
         with get_cursor() as cursor:
-            cursor.execute("SELECT full_name FROM dbo.Customers WHERE customer_id = ?", (customer_id,))
-            row = cursor.fetchone()
-            name = row[0] if row else "Unknown"
             cursor.execute("DELETE FROM dbo.Customers WHERE customer_id = ?", (customer_id,))
 
         log_event(
@@ -503,6 +500,6 @@ class PharmacyService:
             level="WARNING",
             result="SUCCESS",
             user=caller,
-            message=f"Удален покупатель: {name} (ID={customer_id})",
-            details={"customer_id": customer_id, "name": name},
+            message="Удалена карточка.",
+            details={"customer_id": customer_id},
         )

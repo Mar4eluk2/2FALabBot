@@ -20,8 +20,8 @@ import customtkinter as ctk
 
 from app.services import UserSession
 from app.services.backup_service import BackupService
-from app.services.backup_schedule import configure_schedule, read_schedule
-from app.services.event_backup import EventBackupService
+from app.services.backup_schedule import configure_event_retention, configure_schedule, read_event_retention, read_schedule
+from app.services.event_backup import EventBackupService, MAX_RETENTION_DAYS
 from app.services.user_service import UserService
 from app.ui.formatting import utc_to_local_str
 
@@ -169,6 +169,8 @@ class BackupTab(ctk.CTkFrame):
         self.btn_event_restore.pack(side="left", padx=5, pady=8)
         self.btn_schedule = ctk.CTkButton(extra, text="Расписание автобэкапов…", command=self._on_schedule)
         self.btn_schedule.pack(side="left", padx=5, pady=8)
+        self.btn_retention = ctk.CTkButton(extra, text="Срок хранения журнала…", command=self._on_event_retention)
+        self.btn_retention.pack(side="left", padx=5, pady=8)
 
         # Индикатор выполнения длительных задач
         self.progress_bar = ctk.CTkProgressBar(self, mode="indeterminate", height=6)
@@ -221,6 +223,7 @@ class BackupTab(ctk.CTkFrame):
         self.btn_event_backup.configure(state=state)
         self.btn_event_restore.configure(state=state)
         self.btn_schedule.configure(state=state)
+        self.btn_retention.configure(state=state)
 
         if busy:
             self.progress_bar.pack(fill="x", padx=15, pady=(0, 2))
@@ -300,6 +303,34 @@ class BackupTab(ctk.CTkFrame):
             self._run_archive_action("Объединение журнала с копией…",
                                      lambda: EventBackupService.restore(self.session, path, password),
                                      lambda count: f"Добавлено событий из копии: {count}.")
+
+    def _on_event_retention(self):
+        parent = self.winfo_toplevel()
+        try:
+            current = read_event_retention()
+        except Exception:
+            messagebox.showerror("Срок хранения журнала", "Не удалось прочитать настройки хранения.", parent=parent)
+            return
+        days = simpledialog.askinteger(
+            "Срок хранения журнала",
+            "Сколько суток хранить события в БД?\n"
+            "Более старые записи перемещаются в зашифрованные архивы.\n"
+            "0 отключает автоматическое архивирование.",
+            parent=parent, initialvalue=current, minvalue=0, maxvalue=MAX_RETENTION_DAYS,
+        )
+        if days is None or days == current:
+            return
+        password = simpledialog.askstring("Подтверждение", "Введите текущий пароль администратора.",
+                                          parent=parent, show="•")
+        if password is None:
+            return
+
+        def save():
+            UserService.verify_admin_password(self.session, password)
+            configure_event_retention(self.session, days)
+
+        self._run_archive_action("Сохранение срока хранения журнала…", save,
+                                 lambda _: "Срок хранения журнала сохранён.")
 
     def _on_schedule(self):
         parent = self.winfo_toplevel()

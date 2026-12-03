@@ -10,11 +10,9 @@
 from __future__ import annotations
 
 import datetime
-import logging
 import uuid
 from app.db.connection import get_cursor
-from app.db.audit import AuditLogger
-from app.logging_ import log_auth_event
+from app.services.event_log_service import log_event
 from app.security.hashing import hash_password, verify_password
 from app.security.passwords import validate_password
 from app.security.tokens import generate_telegram_link_code, calculate_expiry
@@ -90,17 +88,8 @@ class AuthService:
                 (user_id, link_code, expires_at),
             )
 
-        # 6. Запись в EventLog и локальный журнал
-        log_auth_event("REGISTER_SUBMITTED", user=login, message="Подана заявка на регистрацию со статусом pending")
-        log_auth_event("TG_LINK_CODE_CREATED", user=login, message="Сгенерирован код привязки Telegram")
-        AuditLogger.log(
-            event_type="USER_REGISTERED",
-            status="SUCCESS",
-            details="Подана заявка на регистрацию со статусом pending",
-            user_id=user_id,
-            user_login=login,
-        )
-
+        log_event("AUTH", "REGISTER_SUBMITTED", result="SUCCESS", user=user_id,
+                  actor_login=login, message="Подана заявка на регистрацию.")
         return user_id, link_code
 
     @staticmethod
@@ -132,8 +121,9 @@ class AuthService:
                 """,
                 (user_id, new_code, expires_at),
             )
-            log_auth_event("TG_LINK_CODE_CREATED", user=str(user_id), message="Сгенерирован код привязки Telegram")
-            return new_code
+        log_event("AUTH", "TG_LINK_CODE_CREATED", result="SUCCESS", user=user_id,
+                  auth_method="telegram", message="Создан код привязки Telegram.")
+        return new_code
 
     @staticmethod
     def initiate_login(login: str, password: str, ip_address: str | None = None) -> tuple[str, datetime.datetime]:
@@ -159,8 +149,10 @@ class AuthService:
 
             if not user_row:
                 # Фиктивное время хеширования для предотвращения тайминг-атак
-                log_auth_event("LOGIN_FAILED", user=login, message="Неверный логин или пароль", level=logging.WARNING)
-                AuditLogger.log("LOGIN_FAILED", "FAILURE", "Неверный логин или пароль", user_login=login, ip_address=ip_address)
+                log_event("AUTH", "LOGIN_FAILED", "WARNING", "FAILURE",
+                          user=None, actor_login=login, auth_method="password",
+                          message="Неверный логин или пароль",
+                          details={"reason": "unknown_login", "ip_address": ip_address})
                 raise AuthenticationError("Неверный логин или пароль.")
 
             user_id, pwd_hash, status, telegram_chat_id, failed_attempts, locked_until = user_row
@@ -176,18 +168,24 @@ class AuthService:
 
                 if now_utc < locked_until_utc:
                     minutes_left = max(1, int((locked_until_utc - now_utc).total_seconds() / 60))
-                    log_auth_event("LOGIN_FAILED", user=login, message=f"Попытка входа в заблокированный аккаунт (осталось {minutes_left} мин)", level=logging.WARNING)
-                    AuditLogger.log("LOGIN_REJECTED", "WARNING", f"Попытка входа в заблокированный аккаунт (осталось {minutes_left} мин)", user_id=user_id, user_login=login, ip_address=ip_address)
+                    log_event("AUTH", "LOGIN_REJECTED", "WARNING", "FAILURE",
+                              user=user_id, actor_login=login, auth_method="password",
+                              message=f"Попытка входа в заблокированный аккаунт (осталось {minutes_left} мин)",
+                              details={"reason": "temporarily_locked", "ip_address": ip_address})
                     raise AccountLockedError(f"Аккаунт временно заблокирован после серии неверных попыток. Подождите {minutes_left} мин.", minutes_left=minutes_left)
 
             # 2. Проверка статуса учетной записи
             if status == "pending":
-                log_auth_event("LOGIN_FAILED", user=login, message="Вход отклонен: заявка ожидает подтверждения администратора", level=logging.WARNING)
-                AuditLogger.log("LOGIN_REJECTED", "WARNING", "Вход отклонен: заявка ожидает подтверждения администратора", user_id=user_id, user_login=login, ip_address=ip_address)
+                log_event("AUTH", "LOGIN_REJECTED", "WARNING", "FAILURE",
+                          user=user_id, actor_login=login, auth_method="password",
+                          message="Вход отклонен: заявка ожидает подтверждения администратора",
+                          details={"reason": "account_pending", "ip_address": ip_address})
                 raise AuthenticationError("Ваша учетная запись находится на рассмотрении администратора. Доступ пока не предоставлен.")
             elif status in ("rejected", "blocked"):
-                log_auth_event("LOGIN_FAILED", user=login, message=f"Вход отклонен: учетная запись {status}", level=logging.WARNING)
-                AuditLogger.log("LOGIN_REJECTED", "WARNING", f"Вход отклонен: учетная запись {status}", user_id=user_id, user_login=login, ip_address=ip_address)
+                log_event("AUTH", "LOGIN_REJECTED", "WARNING", "FAILURE",
+                          user=user_id, actor_login=login, auth_method="password",
+                          message=f"Вход отклонен: учетная запись {status}",
+                          details={"reason": "account_inactive", "ip_address": ip_address})
                 raise AuthenticationError("Доступ к учетной записи заблокирован или отклонен администратором.")
 
             # 3. Верификация пароля через Argon2id
@@ -200,16 +198,21 @@ class AuthService:
                         "UPDATE dbo.Users SET failed_attempts = ?, locked_until = ? WHERE user_id = ?",
                         (new_attempts, lock_time, user_id),
                     )
-                    log_auth_event("ACCOUNT_LOCKED", user=login, message="Аккаунт заблокирован на 5 минут после 5 неверных попыток ввода пароля", level=logging.WARNING)
-                    AuditLogger.log("ACCOUNT_LOCKED", "WARNING", "Аккаунт заблокирован на 5 минут после 5 неверных попыток ввода пароля", user_id=user_id, user_login=login, ip_address=ip_address)
+                    cursor.connection.commit()
+                    log_event("AUTH", "ACCOUNT_LOCKED", "WARNING", "FAILURE", user=user_id,
+                              actor_login=login, auth_method="password", message="Учётная запись временно заблокирована.",
+                              details={"reason": "invalid_password", "attempt": new_attempts, "ip_address": ip_address})
                     raise AccountLockedError("Превышено количество попыток ввода пароля (5). Аккаунт заблокирован на 5 минут.", minutes_left=5)
                 else:
                     cursor.execute(
                         "UPDATE dbo.Users SET failed_attempts = ? WHERE user_id = ?",
                         (new_attempts, user_id),
                     )
-                    log_auth_event("LOGIN_FAILED", user=login, message=f"Неверный пароль. Попытка {new_attempts} из 5", level=logging.WARNING)
-                    AuditLogger.log("LOGIN_FAILED", "FAILURE", f"Неверный пароль. Попытка {new_attempts} из 5", user_id=user_id, user_login=login, ip_address=ip_address)
+                    cursor.connection.commit()
+                    log_event("AUTH", "LOGIN_FAILED", "WARNING", "FAILURE",
+                              user=user_id, actor_login=login, auth_method="password",
+                              message=f"Неверный пароль. Попытка {new_attempts} из 5",
+                              details={"reason": "invalid_password", "ip_address": ip_address, "attempt": new_attempts})
                     raise AuthenticationError(f"Неверный логин или пароль. Осталось попыток: {5 - new_attempts}")
 
             # 4. Пароль верен — сбрасываем счетчик неудачных попыток
@@ -217,12 +220,14 @@ class AuthService:
                 "UPDATE dbo.Users SET failed_attempts = 0, locked_until = NULL WHERE user_id = ?",
                 (user_id,),
             )
-            log_auth_event("LOGIN_PASSWORD_OK", user=login, message="Пароль успешно проверен")
 
             # 5. Проверка наличия привязанного Telegram для 2FA
             if not telegram_chat_id:
-                log_auth_event("LOGIN_FAILED", user=login, message="Вход отклонен: Telegram не привязан для 2FA", level=logging.WARNING)
-                AuditLogger.log("LOGIN_FAILED", "FAILURE", "Вход отклонен: Telegram не привязан для 2FA", user_id=user_id, user_login=login, ip_address=ip_address)
+                cursor.connection.commit()
+                log_event("AUTH", "LOGIN_REJECTED", "WARNING", "FAILURE",
+                          user=user_id, actor_login=login, auth_method="password",
+                          message="Вход отклонен: Telegram не привязан для 2FA",
+                          details={"reason": "telegram_unlinked", "ip_address": ip_address})
                 raise AuthenticationError("К вашей учетной записи не привязан Telegram-бот для подтверждения входа. Обратитесь к администратору.")
 
             # 6. Создание 2FA Challenge (TTL 2 минуты)
@@ -237,8 +242,9 @@ class AuthService:
                 (challenge_id, user_id, ip_address, expires_at),
             )
 
-        log_auth_event("2FA_REQUESTED", user=login, message=f"Создан запрос 2FA challenge_id={challenge_id}")
-        AuditLogger.log("2FA_CHALLENGE_CREATED", "INFO", "Создан запрос на подтверждение входа через Telegram", user_id=user_id, user_login=login, ip_address=ip_address)
+        log_event("AUTH", "2FA_REQUESTED", result="SUCCESS", user=user_id, actor_login=login,
+                  auth_method="telegram", message="Создан запрос на подтверждение входа.",
+                  details={"ip_address": ip_address})
         return str(challenge_id), expires_at
 
     @staticmethod
@@ -283,17 +289,17 @@ class AuthService:
 
             if status == "pending" and now_utc >= expires_at_utc:
                 cursor.execute(
-                    "UPDATE dbo.LoginChallenges SET status = 'expired' WHERE challenge_id = ?",
+                    "UPDATE dbo.LoginChallenges SET status = 'expired' WHERE challenge_id = ? AND status = 'pending'",
                     (cid,),
                 )
-                log_auth_event("2FA_EXPIRED", user=ulogin, message="Время подтверждения входа через Telegram (2 мин) истекло", level=logging.WARNING)
-                AuditLogger.log("2FA_EXPIRED", "WARNING", "Время подтверждения входа через Telegram (2 мин) истекло", user_id=uid, user_login=ulogin)
-                return "expired", None
+                if cursor.rowcount == 1:
+                    cursor.connection.commit()
+                    log_event("AUTH", "2FA_EXPIRED", "WARNING", "FAILURE", user=uid,
+                              actor_login=ulogin, auth_method="telegram", message="Истёк срок подтверждения 2FA.")
+                    return "expired", None
+                return "pending", None
 
             if status == "approved":
-                log_auth_event("2FA_CONFIRMED", user=ulogin, message="Вход подтвержден пользователем в Telegram-боте")
-                log_auth_event("LOGIN_SUCCESS", user=ulogin, message="Вход успешно выполнен после 2FA подтверждения")
-                AuditLogger.log("LOGIN_SUCCESS", "SUCCESS", "Вход успешно выполнен после 2FA подтверждения", user_id=uid, user_login=ulogin)
                 session = UserSession(
                     user_id=uid,
                     full_name=full_name,
@@ -306,8 +312,6 @@ class AuthService:
                 return "approved", session
 
             if status == "denied":
-                log_auth_event("2FA_DENIED", user=ulogin, message="Вход отклонен пользователем в Telegram-боте", level=logging.WARNING)
-                AuditLogger.log("2FA_DENIED", "WARNING", "Вход отклонен пользователем в Telegram-боте", user_id=uid, user_login=ulogin)
                 return "denied", None
 
             return "pending", None

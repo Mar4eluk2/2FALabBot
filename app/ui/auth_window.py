@@ -37,13 +37,9 @@ class AuthWindow(ctk.CTk):
         self.resizable(False, False)
 
         attach_gui_exception_handler(self)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
 
         self._build_ui()
-
-    def _on_close(self) -> None:
-        log_app_event("APP_STOP", message="Завершение работы приложения ИС «Аптека»")
-        self.destroy()
 
     def _build_ui(self) -> None:
         # Заголовок
@@ -283,8 +279,11 @@ def run_app() -> None:
     setup_logging()
     install_global_excepthook()
     log_app_event("APP_START", message="Запуск приложения ИС «Аптека»")
-    app = AuthWindow()
-    app.mainloop()
+    try:
+        app = AuthWindow()
+        app.mainloop()
+    finally:
+        log_app_event("APP_STOP", message="Завершение работы приложения ИС «Аптека»")
 
 
 if __name__ == "__main__":

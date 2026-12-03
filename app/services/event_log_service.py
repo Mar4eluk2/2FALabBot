@@ -1,170 +1,246 @@
-"""
-Сервис централизованного журналирования событий в БД (EventLog).
-Реализует:
-- Единую точку записи событий log_event с параметризованным INSERT;
-- Рекурсивную санитизацию секретов в поле details;
-- Fallback-буферизацию в память (до 1000 записей) и в logs/fallback_events.jsonl при недоступности БД;
-- Сброс аварийного буфера при восстановлении связи с БД;
-- Серверную пагинацию (по 200 строк), безопасную сортировку по whitelist и фильтрацию с проверкой прав RBAC.
-"""
+"""Централизованный аудит и восстановление событий после сбоя SQL Server."""
 
 from __future__ import annotations
 
 import collections
 import datetime
 import json
-import logging
 import os
+import re
+import socket
 import sys
 import threading
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from app.db.connection import get_cursor
+from app.logging_.filters import mask_string
 from app.services import AccessDeniedError, UserSession
 
-logger = logging.getLogger(__name__)
-
-# Папка и путь к аварийному журналу
-FALLBACK_DIR = Path("logs")
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
+FALLBACK_DIR = APP_DIR / "logs"
 FALLBACK_FILE = FALLBACK_DIR / "fallback_events.jsonl"
-
-# Буфер в памяти (до 1000 записей)
+QUEUE_BATCH_SIZE = 100
 _memory_buffer: collections.deque[dict[str, Any]] = collections.deque(maxlen=1000)
 _buffer_lock = threading.Lock()
+_flush_lock = threading.Lock()
 _local_state = threading.local()
+_queue_error: str | None = None
 
-# Ключевые слова для маскирования секретов
-SENSITIVE_KEY_SUBSTRINGS = (
-    "password", "pass", "pwd",
-    "code", "otp",
-    "token", "secret",
-    "hash", "key",
-    "connection",
-)
-
-# Белый список столбцов для сортировки (SQL Injection Prevention)
-ALLOWED_SORT_COLUMNS: dict[str, str] = {
-    "log_id": "log_id",
-    "event_time": "event_time",
-    "category": "category",
-    "level": "level",
-    "event_code": "event_code",
-    "result": "result",
-    "user_id": "user_id",
-    "actor_login": "actor_login",
-    "auth_method": "auth_method",
-    "source": "source",
-    "host_name": "host_name",
-    "message": "message",
+_SECRET_FIELDS = {
+    "pass", "pwd", "password", "passwd", "code", "otp", "token", "secret",
+    "hash", "key", "connection", "authorization", "credential", "credentials",
+    "challengeid", "linkcode", "recoverycode", "verificationcode", "clientsecret",
+    "apikey", "accesskey", "accesstoken", "refreshtoken", "idtoken", "bottoken",
+    "passwordhash", "connectionstring", "otpcode", "codeverifier",
 }
+_EVENT_FIELDS = (
+    "event_time", "category", "level", "event_code", "result", "user_id",
+    "actor_login", "auth_method", "source", "host_name", "message", "details",
+)
+ALLOWED_SORT_COLUMNS = {name: name for name in ("log_id", *_EVENT_FIELDS) if name != "details"}
+
+_INSERT_EVENT = """
+    EXEC dbo.sp_AppendEventLog @archive_id=?, @event_time=?, @category=?, @level=?,
+        @event_code=?, @result=?, @user_id=?, @actor_login=?, @auth_method=?,
+        @source=?, @host_name=?, @message=?, @details=?;
+"""
+
+
+def _is_secret_field(key: str) -> bool:
+    if key in {"event_code", "reason_code", "error_code"}:
+        return False
+    words = re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower())
+    return "".join(words) in _SECRET_FIELDS or any(word in _SECRET_FIELDS for word in words)
 
 
 def sanitize_details(data: Any) -> Any:
-    """
-    Рекурсивно санитизирует словарь/список, заменяя значения конфиденциальных ключей на '******'.
-    """
     if isinstance(data, dict):
-        sanitized: dict[str, Any] = {}
-        for k, v in data.items():
-            k_lower = str(k).lower()
-            if any(sub in k_lower for sub in SENSITIVE_KEY_SUBSTRINGS):
-                sanitized[k] = "******"
+        return {mask_string(str(key)): "******" if _is_secret_field(str(key)) else sanitize_details(value)
+                for key, value in data.items()}
+    if isinstance(data, (list, tuple)):
+        return [sanitize_details(item) for item in data]
+    return mask_string(data) if isinstance(data, str) else data
+
+
+def _clean_text(value: Any, limit: int) -> str:
+    return mask_string(str(value if value is not None else "")).replace("\r", " ").replace("\n", " ").strip()[:limit]
+
+
+def _clean_details(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = _clean_text(value, 1000)
+    if not isinstance(value, (dict, list, tuple)):
+        value = {"value": _clean_text(value, 1000)}
+    return json.dumps(sanitize_details(value), ensure_ascii=False, default=lambda item: _clean_text(item, 1000))
+
+
+def _insert_event(cursor, event: dict[str, Any]) -> None:
+    event_time = datetime.datetime.fromisoformat(event["event_time"])
+    if event_time.tzinfo is not None:
+        event_time = event_time.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    fields = dict(event, event_time=event_time)
+    cursor.execute(_INSERT_EVENT, (event["archive_id"], *(fields.get(key) for key in _EVENT_FIELDS)))
+
+
+def _queue_directory() -> Path:
+    return FALLBACK_DIR / "event_queue"
+
+
+def _report_queue_error(message: str) -> None:
+    global _queue_error
+    if _queue_error == message:
+        return
+    _queue_error = message
+    if sys.stderr is not None:
+        sys.stderr.write(f"EventLog: {message}\n")
+
+
+def _save_pending_event(event: dict[str, Any]) -> Path:
+    directory = _queue_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{event['archive_id']}.json"
+    with NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", suffix=".tmp", delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(event, output, ensure_ascii=False)
+            output.flush()
+            os.fsync(output.fileno())
+            output.close()
+            temporary.replace(target)
+        finally:
+            output.close()
+            temporary.unlink(missing_ok=True)
+    return target
+
+
+def _remove_from_memory(archive_ids) -> None:
+    with _buffer_lock:
+        remaining = [event for event in _memory_buffer if event["archive_id"] not in archive_ids]
+        _memory_buffer.clear()
+        _memory_buffer.extend(remaining)
+
+
+def _restore_legacy_queue(directory: Path) -> None:
+    if FALLBACK_FILE.is_file():
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            FALLBACK_FILE.replace(directory / f"legacy-{uuid4()}.jsonl")
+        except FileNotFoundError:
+            pass  # Другой процесс уже переместил файл.
+    for path in directory.glob("legacy-*.jsonl"):
+        malformed = False
+        try:
+            with path.open("rb") as source:
+                for number, line in enumerate(source, 1):
+                    if not line.strip():
+                        continue
+                    try:
+                        event = json.loads(line.decode("utf-8"))
+                        if not isinstance(event, dict):
+                            raise ValueError("Expected an event object")
+                        datetime.datetime.fromisoformat(event["event_time"])
+                        event["event_code"] = _clean_text(event["event_code"], 50)
+                        event["message"] = _clean_text(event.get("message"), 500)
+                        event["actor_login"] = _clean_text(event.get("actor_login"), 100) or None
+                        event["details"] = _clean_details(event.get("details"))
+                        event["archive_id"] = str(uuid5(NAMESPACE_URL, f"pharmacy-event:{path.name}:{number}"))
+                    except (ValueError, TypeError, KeyError):
+                        malformed = True
+                        continue
+                    _save_pending_event(event)
+            if malformed:
+                path.replace(path.with_suffix(".quarantine"))
+                _report_queue_error("Некоторые старые записи журнала перемещены в карантин.")
             else:
-                sanitized[k] = sanitize_details(v)
-        return sanitized
-    elif isinstance(data, list):
-        return [sanitize_details(item) for item in data]
-    elif isinstance(data, tuple):
-        return [sanitize_details(item) for item in data]
-    return data
-
-
-def _append_to_fallback_file(entry: dict[str, Any]) -> None:
-    """Дописывает запись в аварийный JSONL-файл."""
-    try:
-        FALLBACK_DIR.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(entry, ensure_ascii=False, default=str)
-        with open(FALLBACK_FILE, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except Exception as e:
-        sys.stderr.write(f"[EventLog fallback file error] {e}\n")
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            if path.exists():
+                raise
 
 
 def flush_fallback_events() -> int:
-    """
-    Переносит накопленные аварийные события из файла и буфера памяти в базу данных.
-    Возвращает количество успешно вставленных записей.
-    """
-    with _buffer_lock:
-        events_to_flush: list[dict[str, Any]] = []
-
-        # 1. Читаем из файла
-        if FALLBACK_FILE.is_file():
+    """Переносит события пакетами, удаляя из очереди только после коммита."""
+    global _queue_error
+    if not _flush_lock.acquire(blocking=False):
+        return 0
+    try:
+        directory = _queue_directory()
+        _restore_legacy_queue(directory)
+        pending: dict[str, tuple[dict[str, Any], Path | None]] = {}
+        with _buffer_lock:
+            in_memory = list(_memory_buffer)[:QUEUE_BATCH_SIZE]
+        persisted = set()
+        for event in in_memory:
+            archive_id = event["archive_id"]
             try:
-                with open(FALLBACK_FILE, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line_str = line.strip()
-                        if line_str:
-                            try:
-                                events_to_flush.append(json.loads(line_str))
-                            except Exception:
-                                pass
-            except Exception as e:
-                logger.warning("Ошибка чтения fallback_events.jsonl: %s", e)
-
-        # 2. Если в файле было пусто, берем из буфера памяти
-        if not events_to_flush and _memory_buffer:
-            events_to_flush = list(_memory_buffer)
-
-        if not events_to_flush:
-            return 0
-
-        flushed_count = 0
-        try:
-            with get_cursor(autocommit=True, skip_log=True) as cursor:
-                insert_sql = """
-                INSERT INTO dbo.EventLog (
-                    event_time, category, level, event_code, result,
-                    user_id, actor_login, auth_method, source, host_name,
-                    message, details
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """
-                for ev in events_to_flush:
-                    ev_time = ev.get("event_time")
-                    cursor.execute(
-                        insert_sql,
-                        (
-                            ev_time,
-                            ev.get("category"),
-                            ev.get("level"),
-                            ev.get("event_code"),
-                            ev.get("result"),
-                            ev.get("user_id"),
-                            ev.get("actor_login"),
-                            ev.get("auth_method"),
-                            ev.get("source", "app"),
-                            ev.get("host_name"),
-                            ev.get("message", "")[:500],
-                            ev.get("details"),
-                        ),
-                    )
-                    flushed_count += 1
-
-            # Очищаем память и удаляем файл после успешной вставки всех записей
-            _memory_buffer.clear()
-            if FALLBACK_FILE.is_file():
+                path = _save_pending_event(event)
+            except OSError:
+                path = None
+            else:
+                persisted.add(archive_id)
+            pending[archive_id] = event, path
+        if persisted:
+            _remove_from_memory(persisted)
+        for path in sorted(directory.glob("*.json"))[:QUEUE_BATCH_SIZE]:
+            try:
+                event = json.loads(path.read_text(encoding="utf-8"))
+                if event["archive_id"] != path.stem:
+                    raise ValueError("Unexpected event identifier")
+                datetime.datetime.fromisoformat(event["event_time"])
+            except FileNotFoundError:
+                continue
+            except (ValueError, KeyError, TypeError):
                 try:
-                    FALLBACK_FILE.unlink()
-                except Exception:
-                    # Если файл заблокирован, просто усекаем его
-                    with open(FALLBACK_FILE, "w", encoding="utf-8") as f:
-                        pass
-            logger.info("Успешно сброшено %d аварийных событий в EventLog", flushed_count)
-        except Exception as e:
-            logger.warning("Не удалось сбросить fallback-события в БД (связь еще не восстановлена): %s", e)
+                    path.replace(path.with_suffix(".quarantine"))
+                except FileNotFoundError:
+                    continue
+                _report_queue_error("Повреждённая запись журнала перемещена в карантин.")
+                continue
+            pending[event["archive_id"]] = event, path
+        if pending:
+            with get_cursor(skip_log=True) as cursor:
+                for event, _ in pending.values():
+                    _insert_event(cursor, event)
+            _remove_from_memory(pending)
+            for _, path in pending.values():
+                if path is not None:
+                    path.unlink(missing_ok=True)
+        _queue_error = None
+        return len(pending)
+    except Exception:
+        _report_queue_error("Не удалось перенести аварийные события. Очередь сохранена для повторной попытки.")
+        return 0
+    finally:
+        _flush_lock.release()
 
-        return flushed_count
+
+def fallback_status() -> dict[str, Any]:
+    with _buffer_lock:
+        in_memory = len(_memory_buffer)
+    directory = _queue_directory()
+    files = list(directory.glob("*.json")) + list(directory.glob("legacy-*.jsonl"))
+    if FALLBACK_FILE.is_file():
+        files.append(FALLBACK_FILE)
+    timestamps = []
+    for path in files:
+        try:
+            timestamps.append(path.stat().st_mtime)
+        except FileNotFoundError:
+            continue
+    with _buffer_lock:
+        if _memory_buffer:
+            timestamps.append(datetime.datetime.fromisoformat(_memory_buffer[0]["event_time"]).timestamp())
+    oldest = datetime.datetime.fromtimestamp(min(timestamps), datetime.timezone.utc) if timestamps else None
+    return {"pending_files": len(files), "in_memory": in_memory, "oldest": oldest,
+            "quarantined": sum(1 for _ in directory.glob("*.quarantine")), "error": _queue_error}
 
 
 def log_event(
@@ -180,143 +256,57 @@ def log_event(
     source: str = "app",
     user_id: int | None = None,
 ) -> None:
-    """
-    Единая точка журналирования событий в БД.
-    
-    Гарантии безопасности:
-    - Параметризованный INSERT;
-    - Никогда не выбрасывает исключение в вызывающий код;
-    - Маскирование секретов в details;
-    - Обрезка message до 500 символов;
-    - Автоматическая буферизация в память и logs/fallback_events.jsonl при недоступности БД.
-    """
     if getattr(_local_state, "in_log_event", False):
         return
-
     _local_state.in_log_event = True
     try:
-        # 1. Нормализация категории и уровня
         category = (category or "SYSTEM").upper()
-        if category not in ("SYSTEM", "AUTH", "ACCESS", "USER_ACTION", "DATA", "BACKUP"):
-            category = "SYSTEM"
-
         level = (level or "INFO").upper()
-        if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
-            level = "INFO"
-
-        if result:
-            result = result.upper()
-            if result not in ("SUCCESS", "FAILURE"):
-                result = None
-
-        if auth_method:
-            auth_method = auth_method.lower()
-            if auth_method not in ("password", "telegram", "google"):
-                auth_method = None
-
         source = (source or "app").lower()
-        if source not in ("app", "bot"):
-            source = "app"
-
-        # 2. Извлечение user_id и actor_login
-        resolved_user_id: int | None = user_id
-        resolved_login: str | None = actor_login
-
+        result = result.upper() if result else None
+        auth_method = auth_method.lower() if auth_method else None
         if isinstance(user, UserSession):
-            resolved_user_id = user.user_id
-            if not resolved_login:
-                resolved_login = user.login
+            user_id = user.user_id
+            actor_login = actor_login or user.login
         elif isinstance(user, int):
-            resolved_user_id = user
-        elif isinstance(user, str) and user and user != "-":
-            if not resolved_login:
-                resolved_login = user
-
-        if resolved_login and len(resolved_login) > 100:
-            resolved_login = resolved_login[:100]
-
-        # 3. Санитизация и усечение message
-        clean_message = str(message or "")
-        clean_message = clean_message.replace("\r", " ").replace("\n", " ").strip()
-        if len(clean_message) > 500:
-            clean_message = clean_message[:500]
-
-        # 4. Санитизация details и сериализация в валидный JSON
-        json_details: str | None = None
-        if details is not None:
-            try:
-                if isinstance(details, str):
-                    try:
-                        parsed = json.loads(details)
-                        sanitized = sanitize_details(parsed)
-                        json_details = json.dumps(sanitized, ensure_ascii=False)
-                    except Exception:
-                        sanitized = {"raw_details": details[:1000]}
-                        json_details = json.dumps(sanitized, ensure_ascii=False)
-                elif isinstance(details, (dict, list)):
-                    sanitized = sanitize_details(details)
-                    json_details = json.dumps(sanitized, ensure_ascii=False)
-                else:
-                    json_details = json.dumps({"value": str(details)}, ensure_ascii=False)
-            except Exception:
-                json_details = json.dumps({"error": "Failed to serialize details"}, ensure_ascii=False)
-
-        # 5. Попытка записи в базу данных
-        sql = """
-        INSERT INTO dbo.EventLog (
-            event_time, category, level, event_code, result,
-            user_id, actor_login, auth_method, source, host_name,
-            message, details
-        ) VALUES (SYSUTCDATETIME(), ?, ?, ?, ?, ?, ?, ?, ?, HOST_NAME(), ?, ?);
-        """
-        params = (
-            category,
-            level,
-            event_code[:50],
-            result,
-            resolved_user_id,
-            resolved_login,
-            auth_method,
-            source,
-            clean_message,
-            json_details,
-        )
-
-        with get_cursor(autocommit=True, skip_log=True) as cursor:
-            cursor.execute(sql, params)
-
-        # Если в буфере были аварийные записи, пробуем сбросить их
-        if _memory_buffer or (FALLBACK_FILE.is_file() and FALLBACK_FILE.stat().st_size > 0):
-            flush_fallback_events()
-
-    except Exception as db_err:
-        # База данных недоступна — сохраняем событие в аварийный буфер и fallback файл
+            user_id = user
+        elif isinstance(user, str) and user != "-":
+            actor_login = actor_login or user
+        event = {
+            "archive_id": str(uuid4()),
+            "event_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "category": category if category in {"SYSTEM", "AUTH", "ACCESS", "USER_ACTION", "DATA", "BACKUP"} else "SYSTEM",
+            "level": level if level in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"} else "INFO",
+            "event_code": _clean_text(event_code, 50),
+            "result": result if result in {"SUCCESS", "FAILURE"} else None,
+            "user_id": user_id,
+            "actor_login": _clean_text(actor_login, 100) or None,
+            "auth_method": auth_method if auth_method in {"password", "telegram", "google"} else None,
+            "source": source if source in {"app", "bot"} else "app",
+            "host_name": _clean_text(socket.gethostname(), 100),
+            "message": _clean_text(message, 500),
+            "details": _clean_details(details),
+        }
         try:
-            fallback_entry = {
-                "event_time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "category": category,
-                "level": level,
-                "event_code": event_code,
-                "result": result,
-                "user_id": resolved_user_id,
-                "actor_login": resolved_login,
-                "auth_method": auth_method,
-                "source": source,
-                "host_name": os.environ.get("COMPUTERNAME", "UNKNOWN"),
-                "message": clean_message,
-                "details": json_details,
-            }
-            with _buffer_lock:
-                _memory_buffer.append(fallback_entry)
-            _append_to_fallback_file(fallback_entry)
-        except Exception as fb_err:
-            sys.stderr.write(f"[CRITICAL: Fallback storage failure] {fb_err} (orig db error: {db_err})\n")
+            with get_cursor(skip_log=True) as cursor:
+                _insert_event(cursor, event)
+        except Exception:
+            try:
+                _save_pending_event(event)
+            except OSError:
+                with _buffer_lock:
+                    full = len(_memory_buffer) == _memory_buffer.maxlen
+                    _memory_buffer.append(event)
+                _report_queue_error("Память переполнена, самое старое событие потеряно." if full
+                                    else "Файл очереди недоступен. Событие временно сохранено в памяти.")
+    except Exception:
+        _report_queue_error("Не удалось подготовить событие для записи.")
     finally:
         _local_state.in_log_event = False
 
 
 class EventLogService:
-    """Сервис чтения, фильтрации и пагинации журнала событий."""
+    """Чтение, фильтрация и серверная пагинация журнала."""
 
     @classmethod
     def query_events(
@@ -336,197 +326,80 @@ class EventLogService:
         auth_method: str | None = None,
         search_query: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        """
-        Выполняет выборку событий журнала с серверной пагинацией и фильтрами.
-        
-        Просмотр доступен только администраторам.
-
-        Возвращает:
-            (список_записей, общее_число_записей)
-        """
-        # 1. Проверка прав RBAC в сервисном слое
         if caller.role_name != "admin":
-            log_event(
-                category="ACCESS",
-                event_code="ACCESS_DENIED",
-                level="WARNING",
-                result="FAILURE",
-                user=caller,
-                message=f"Отказ в доступе к журналу событий пользователю с ролью '{caller.role_name}'",
-            )
+            log_event("ACCESS", "ACCESS_DENIED", "WARNING", "FAILURE", caller,
+                      "Отказано в просмотре журнала событий.", details={"action": "view_event_log"})
             raise AccessDeniedError("Для просмотра журнала событий требуются права администратора.")
 
-        # 2. Валидация сортировки (whitelist)
-        safe_sort_col = ALLOWED_SORT_COLUMNS.get(sort_by.lower(), "event_time")
-        safe_sort_dir = "ASC" if sort_dir.upper() == "ASC" else "DESC"
+        sort_column = ALLOWED_SORT_COLUMNS.get(sort_by.lower(), "event_time")
+        direction = "ASC" if sort_dir.upper() == "ASC" else "DESC"
+        order = f"{sort_column} {direction}"
+        if sort_column != "log_id":
+            order += f", log_id {direction}"
 
-        # 3. Формирование WHERE условий и параметров
         conditions: list[str] = []
         params: list[Any] = []
-
-        if time_from:
-            conditions.append("event_time >= ?")
-            params.append(time_from)
-
-        if time_to:
-            conditions.append("event_time <= ?")
-            params.append(time_to)
-
-        if category and category != "ALL":
-            conditions.append("category = ?")
-            params.append(category)
-
-        if level and level != "ALL":
-            conditions.append("level = ?")
-            params.append(level)
-
-        if event_code and event_code.strip():
-            conditions.append("event_code = ?")
-            params.append(event_code.strip())
-
+        for expression, value in (("event_time >= ?", time_from), ("event_time <= ?", time_to),
+                                  ("category = ?", category), ("level = ?", level),
+                                  ("event_code = ?", event_code.strip() if event_code else None)):
+            if value and (expression not in ("category = ?", "level = ?") or value != "ALL"):
+                conditions.append(expression)
+                params.append(value)
+        for column, value in (("result", result), ("auth_method", auth_method)):
+            if value == "NULL":
+                conditions.append(f"{column} IS NULL")
+            elif value and value != "ALL":
+                conditions.append(f"{column} = ?")
+                params.append(value)
         if actor_login and actor_login.strip():
             conditions.append("actor_login LIKE ?")
             params.append(f"%{actor_login.strip()}%")
-
-        if result and result != "ALL":
-            if result == "NULL":
-                conditions.append("result IS NULL")
-            else:
-                conditions.append("result = ?")
-                params.append(result)
-
-        if auth_method and auth_method != "ALL":
-            if auth_method == "NULL":
-                conditions.append("auth_method IS NULL")
-            else:
-                conditions.append("auth_method = ?")
-                params.append(auth_method)
-
         if search_query and search_query.strip():
             conditions.append("(message LIKE ? OR details LIKE ?)")
-            p = f"%{search_query.strip()}%"
-            params.extend([p, p])
-
-        where_clause = " WHERE " + " AND ".join(conditions) if conditions else ""
-
-        # 4. Подсчет общего количества записей (COUNT)
-        count_sql = f"SELECT COUNT(*) FROM dbo.EventLog{where_clause};"
-
+            params.extend([f"%{search_query.strip()}%"] * 2)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with get_cursor() as cursor:
-            cursor.execute(count_sql, tuple(params))
-            total_count = cursor.fetchone()[0]
-
-            # 5. Выборка данных
-            offset = max(0, (page - 1) * page_size)
-            data_sql = f"""
-            SELECT log_id, event_time, category, level, event_code, result,
-                   user_id, actor_login, auth_method, source, host_name,
-                   message, details
-            FROM dbo.EventLog
-            {where_clause}
-            ORDER BY {safe_sort_col} {safe_sort_dir}
-            OFFSET ? ROWS FETCH NEXT ? ROWS ONLY;
-            """
-            query_params = list(params) + [offset, page_size]
-            cursor.execute(data_sql, tuple(query_params))
-
-            columns = [col[0] for col in cursor.description]
-            rows = cursor.fetchall()
-            items = [dict(zip(columns, row)) for row in rows]
-
-        return items, total_count
+            cursor.execute(f"SELECT COUNT(*) FROM dbo.EventLog{where};", tuple(params))
+            total = cursor.fetchone()[0]
+            cursor.execute(f"""
+                SELECT log_id, event_time, category, level, event_code, result, user_id, actor_login,
+                       auth_method, source, host_name, message, details
+                FROM dbo.EventLog{where} ORDER BY {order}
+                OFFSET ? ROWS FETCH NEXT ? ROWS ONLY;
+            """, (*params, max(0, page - 1) * page_size, page_size))
+            columns = [column[0] for column in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()], total
 
     @classmethod
     def detect_security_incidents(cls, caller: UserSession, hours: int = 24) -> dict[str, Any]:
-        """
-        Мини-SIEM: анализирует события за последние `hours` часов и выявляет инциденты ИБ:
-        - серии неудачных входов (брутфорс / подбор пароля);
-        - блокировки аккаунтов (ACCOUNT_LOCKED);
-        - отказы в доступе (ACCESS_DENIED);
-        - нарушения целостности (INTEGRITY_VIOLATION) и критические ошибки.
-        Доступно только роли admin.
-        """
         if caller.role_name != "admin":
             raise AccessDeniedError("Анализ инцидентов ИБ доступен только администратору.")
-
         since_utc = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
-
         with get_cursor() as cursor:
-            # 1. Подозрительные серии неудачных входов (>= 3 попыток)
-            cursor.execute(
-                """
-                SELECT ISNULL(actor_login, '-') AS actor, COUNT(*) AS cnt
-                FROM dbo.EventLog
+            cursor.execute("""
+                SELECT actor_login, COUNT(*) AS cnt FROM dbo.EventLog
                 WHERE event_time >= ? AND event_code IN ('LOGIN_FAILED', 'GOOGLE_LOGIN_FAILED')
-                GROUP BY ISNULL(actor_login, '-')
-                HAVING COUNT(*) >= 3
-                ORDER BY cnt DESC;
-                """,
-                (since_utc,),
-            )
-            bruteforce_suspects = [{"actor": r[0], "attempts": int(r[1])} for r in cursor.fetchall()]
-
-            # 2. Блокировки аккаунтов
-            cursor.execute(
-                """
-                SELECT COUNT(*) FROM dbo.EventLog
-                WHERE event_time >= ? AND event_code = 'ACCOUNT_LOCKED';
-                """,
-                (since_utc,),
-            )
-            locked_count = int(cursor.fetchone()[0])
-
-            # 3. Отказы в доступе
-            cursor.execute(
-                """
-                SELECT COUNT(*) FROM dbo.EventLog
-                WHERE event_time >= ? AND event_code = 'ACCESS_DENIED';
-                """,
-                (since_utc,),
-            )
-            access_denied_count = int(cursor.fetchone()[0])
-
-            # 4. Нарушения целостности и критические события
-            cursor.execute(
-                """
-                SELECT COUNT(*) FROM dbo.EventLog
-                WHERE event_time >= ? AND (event_code = 'INTEGRITY_VIOLATION' OR level = 'CRITICAL');
-                """,
-                (since_utc,),
-            )
-            critical_count = int(cursor.fetchone()[0])
-
-            # 5. Последние 15 инцидентов (WARNING/ERROR/CRITICAL)
-            cursor.execute(
-                """
+                    AND result = 'FAILURE' AND actor_login IS NOT NULL
+                GROUP BY actor_login HAVING COUNT(*) >= 3 ORDER BY cnt DESC;
+            """, (since_utc,))
+            suspects = [{"actor": row[0], "attempts": int(row[1])} for row in cursor.fetchall()]
+            cursor.execute("""
+                SELECT COUNT(CASE WHEN event_code = 'ACCOUNT_LOCKED' THEN 1 END),
+                       COUNT(CASE WHEN event_code = 'ACCESS_DENIED' THEN 1 END),
+                       COUNT(CASE WHEN event_code = 'INTEGRITY_VIOLATION' OR level = 'CRITICAL' THEN 1 END)
+                FROM dbo.EventLog WHERE event_time >= ?;
+            """, (since_utc,))
+            locked, denied, critical = map(int, cursor.fetchone())
+            cursor.execute("""
                 SELECT TOP 15 event_time, level, event_code, ISNULL(actor_login, '-') AS actor_login, message
-                FROM dbo.EventLog
-                WHERE event_time >= ? AND (
-                    event_code IN ('LOGIN_FAILED', 'GOOGLE_LOGIN_FAILED', 'ACCOUNT_LOCKED', 'ACCESS_DENIED', 'INTEGRITY_VIOLATION', 'RESTORE_FAILED', 'SESSION_TIMEOUT')
+                FROM dbo.EventLog WHERE event_time >= ? AND (
+                    event_code IN ('LOGIN_FAILED', 'GOOGLE_LOGIN_FAILED', 'ACCOUNT_LOCKED', 'ACCESS_DENIED',
+                                   'INTEGRITY_VIOLATION', 'RESTORE_FAILED', 'SESSION_TIMEOUT')
                     OR level = 'CRITICAL'
-                )
-                ORDER BY event_time DESC;
-                """,
-                (since_utc,),
-            )
-            recent_incidents = [
-                {
-                    "event_time": r[0],
-                    "level": r[1],
-                    "event_code": r[2],
-                    "actor_login": r[3],
-                    "message": r[4],
-                }
-                for r in cursor.fetchall()
-            ]
-
-        has_alerts = bool(bruteforce_suspects or locked_count > 0 or access_denied_count > 0 or critical_count > 0)
-        return {
-            "hours": hours,
-            "has_alerts": has_alerts,
-            "bruteforce_suspects": bruteforce_suspects,
-            "locked_count": locked_count,
-            "access_denied_count": access_denied_count,
-            "critical_count": critical_count,
-            "recent_incidents": recent_incidents,
-        }
+                ) ORDER BY event_time DESC, log_id DESC;
+            """, (since_utc,))
+            keys = ("event_time", "level", "event_code", "actor_login", "message")
+            recent = [dict(zip(keys, row)) for row in cursor.fetchall()]
+        return {"hours": hours, "has_alerts": bool(suspects or locked or denied or critical),
+                "bruteforce_suspects": suspects, "locked_count": locked, "access_denied_count": denied,
+                "critical_count": critical, "recent_incidents": recent}

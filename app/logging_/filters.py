@@ -12,26 +12,26 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
 
 # Список регулярных выражений для поиска и маскирования секретов
 SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Telegram Bot Token
-    (re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,50}\b"), "[BOT_TOKEN_MASKED]"),
+    (re.compile(r"(?<!\d)\d{5,}:[A-Za-z0-9_-]{30,}"), "[BOT_TOKEN_MASKED]"),
     # Argon2id хеши ($argon2id$v=19$m=65536,t=3,p=4$...)
     (re.compile(r"\$argon2id\$[^\s|]+"), "[HASH_MASKED]"),
     # Google OAuth client secret (GOCSPX-...)
     (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]+\b"), "[GOOGLE_SECRET_MASKED]"),
     # 256-битные hex-ключи (64 шестнадцатеричных символа)
     (re.compile(r"\b[0-9a-fA-F]{64}\b"), "[HEX_KEY_MASKED]"),
-    # Пароли вида password=..., pwd=..., пароль:...
-    (re.compile(r"(?i)\b(password|passwd|pwd|пароль)\s*[:=]\s*([^\s|;]+)"), r"\1=******"),
-    # Одноразовые коды вида code=123456, код=ABC12345
-    (re.compile(r"(?i)\b(code|код)\s*[:=]\s*([A-Za-z0-9_-]+)"), r"\1=******"),
-    # Пароли в строках подключения ODBC (PWD=...;)
-    (re.compile(r"(?i)\b(PWD|Password)\s*=\s*([^\s;]+)"), r"\1=******"),
-    # Токены вида token=...
-    (re.compile(r"(?i)\b(token|токен)\s*[:=]\s*([^\s|;]+)"), r"\1=******"),
+    (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+"), r"\1 ******"),
+    (re.compile(r"(?i)(://)[^/\s@]+@"), r"\1******@"),
+    (re.compile(
+        r"""(?ix)(?<![\w-])(
+            password|passwd|pwd|пароль|(?:(?:access|refresh|id|bot)[_-]?)?token|токен|
+            (?:(?:otp|link|recovery|verification)[_-]?)?code|код|otp|
+            client[_-]?secret|secret|api[_-]?key|challenge[_-]?id|code[_-]?verifier
+        )["']?\s*[:=]\s*(?:\{(?:[^}]|}})*\}|"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|[^\s|;,&]+)"""
+    ), r"\1=******"),
 ]
 
 

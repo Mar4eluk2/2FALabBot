@@ -1,7 +1,6 @@
 """
 Главное окно приложения ИС «Аптека».
 Динамически отображает рабочие вкладки в зависимости от роли аутентифицированного пользователя (RBAC).
-Журналирует открытие разделов (SECTION_OPENED).
 """
 
 from __future__ import annotations
@@ -39,16 +38,6 @@ class MainWindow(ctk.CTk):
         self._idle_after_id: str | None = None
         self._setup_inactivity_monitor()
 
-        log_event(
-            category="USER_ACTION",
-            event_code="SECTION_OPENED",
-            level="INFO",
-            result="SUCCESS",
-            user=self.session,
-            message=f"Пользователь вошел в главное окно системы (роль: {self.session.role_name})",
-            details={"role": self.session.role_name, "section": "main_window"},
-        )
-
     def _setup_inactivity_monitor(self) -> None:
         """Отслеживает активность пользователя для автоматического завершения сессии (PAM)."""
         for ev in ("<Motion>", "<KeyPress>", "<ButtonPress>"):
@@ -85,7 +74,7 @@ class MainWindow(ctk.CTk):
             )
         except Exception:
             pass
-        self._logout()
+        self._logout(record_event=False)
 
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self, height=60, corner_radius=0, fg_color="#1F2937")
@@ -146,7 +135,8 @@ class MainWindow(ctk.CTk):
             AdminTab(tab_admin, self.session).pack(fill="both", expand=True)
 
             tab_audit = self.tabview.add("Журнал событий")
-            EventLogTab(tab_audit, self.session).pack(fill="both", expand=True)
+            self.event_log = EventLogTab(tab_audit, self.session)
+            self.event_log.pack(fill="both", expand=True)
 
             tab_backup = self.tabview.add("Резервные копии")
             BackupTab(tab_backup, self.session, on_logout=self._logout).pack(fill="both", expand=True)
@@ -164,25 +154,18 @@ class MainWindow(ctk.CTk):
         ProfileTab(tab_profile, self.session).pack(fill="both", expand=True)
 
     def _on_tab_change(self) -> None:
-        """Логирует переключение разделов интерфейса."""
-        active_tab = self.tabview.get()
-        log_event(
-            category="USER_ACTION",
-            event_code="SECTION_OPENED",
-            level="INFO",
-            result="SUCCESS",
-            user=self.session,
-            message=f"Переключение на вкладку «{active_tab}»",
-            details={"section": active_tab},
-        )
+        if self.tabview.get() == "Журнал событий" and self.event_log.refresh_logs():
+            log_event("ACCESS", "EVENT_LOG_VIEWED", result="SUCCESS", user=self.session,
+                      message="Администратор открыл журнал событий.")
 
-    def _logout(self) -> None:
+    def _logout(self, *, record_event: bool = True) -> None:
         if getattr(self, "_idle_after_id", None) is not None:
             try:
                 self.after_cancel(self._idle_after_id)
             except Exception:
                 pass
             self._idle_after_id = None
-        log_auth_event("LOGOUT", user=self.session.login, message="Пользователь выполнил выход из системы")
+        if record_event:
+            log_event("AUTH", "LOGOUT", result="SUCCESS", user=self.session, message="Пользователь вышел из системы.")
         self.destroy()
         self.on_logout()

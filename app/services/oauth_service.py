@@ -17,7 +17,6 @@ from google.auth.transport import requests as google_requests
 
 from app.config import config
 from app.db.connection import get_cursor
-from app.db.audit import AuditLogger
 from app.services import ServiceError, UserSession
 from app.services.event_log_service import log_event
 
@@ -82,7 +81,7 @@ class GoogleAuthService:
                 result="FAILURE",
                 auth_method="google",
                 message=f"Ошибка Google OAuth потока: {reason}",
-                details={"reason": reason, "error_details": str(e)},
+                details={"reason": reason},
             )
             raise ServiceError(f"Ошибка входа через Google ({reason}): {e}") from e
 
@@ -102,7 +101,7 @@ class GoogleAuthService:
                 result="FAILURE",
                 auth_method="google",
                 message="Невалидный токен Google ID",
-                details={"reason": "token_invalid", "error_details": str(e)},
+                details={"reason": "token_invalid"},
             )
             raise ServiceError(f"Не удалось валидировать Google ID-токен: {e}") from e
 
@@ -113,10 +112,9 @@ class GoogleAuthService:
                 event_code="GOOGLE_LOGIN_FAILED",
                 level="WARNING",
                 result="FAILURE",
-                actor_login=email,
                 auth_method="google",
                 message="Google email не подтвержден",
-                details={"reason": "other", "email": email},
+                details={"reason": "other"},
             )
             raise ServiceError("Google-аккаунт не предоставил подтвержденный адрес электронной почты.")
 
@@ -157,17 +155,10 @@ class GoogleAuthService:
                         level="INFO",
                         result="SUCCESS",
                         user_id=uid,
-                        actor_login=email,
+                        actor_login=ulogin,
                         auth_method="google",
-                        message=f"Успешный вход через Google OAuth: {email}",
-                        details={"email": email, "user_id": uid, "login": ulogin, "role": role_name},
-                    )
-                    AuditLogger.log(
-                        "GOOGLE_LOGIN_SUCCESS",
-                        "SUCCESS",
-                        f"Успешный прямой вход через привязанный Google аккаунт ({email})",
-                        user_id=uid,
-                        user_login=ulogin,
+                        message="Успешный вход через Google OAuth.",
+                        details={"role": role_name},
                     )
                     session = UserSession(
                         user_id=uid,
@@ -187,10 +178,10 @@ class GoogleAuthService:
                         level="WARNING",
                         result="FAILURE",
                         user_id=uid,
-                        actor_login=email,
+                        actor_login=ulogin,
                         auth_method="google",
-                        message=f"Вход через Google отклонен: заявка ожидает подтверждения ({email})",
-                        details={"reason": "account_pending", "email": email, "user_id": uid},
+                        message="Вход через Google отклонён. Заявка ожидает подтверждения.",
+                        details={"reason": "account_pending"},
                     )
                     return "pending_exists", None, "Ваша заявка ожидает одобрения администратором системы."
 
@@ -201,10 +192,10 @@ class GoogleAuthService:
                         level="WARNING",
                         result="FAILURE",
                         user_id=uid,
-                        actor_login=email,
+                        actor_login=ulogin,
                         auth_method="google",
-                        message=f"Вход через Google отклонен: аккаунт {ustatus} ({email})",
-                        details={"reason": "account_blocked", "email": email, "user_id": uid, "status": ustatus},
+                        message="Вход через Google отклонён. Учётная запись неактивна.",
+                        details={"reason": "account_inactive", "status": ustatus},
                     )
                     return "rejected", None, "Учетная запись заблокирована или отклонена администратором."
 
@@ -214,10 +205,9 @@ class GoogleAuthService:
                 event_code="GOOGLE_LOGIN_FAILED",
                 level="WARNING",
                 result="FAILURE",
-                actor_login=email,
                 auth_method="google",
-                message=f"Вход через Google не выполнен: email {email} не привязан к аккаунту",
-                details={"reason": "email_not_linked", "email": email},
+                message="Google-аккаунт не привязан к учётной записи.",
+                details={"reason": "email_not_linked"},
             )
 
             # Создаем новую заявку со статусом 'pending'
@@ -255,8 +245,8 @@ class GoogleAuthService:
             user_id=new_uid,
             actor_login=candidate_login,
             auth_method="google",
-            message=f"Создана заявка на регистрацию через Google OAuth: {email}",
-            details={"email": email, "full_name": display_name, "role": "reader"},
+            message="Создана заявка на регистрацию через Google OAuth.",
+            details={"role": "reader"},
         )
 
         return (
@@ -286,6 +276,8 @@ class GoogleAuthService:
                 "UPDATE dbo.Users SET google_email = ? WHERE user_id = ?",
                 (email, user_id),
             )
+            cursor.execute("SELECT login FROM dbo.Users WHERE user_id = ?", (user_id,))
+            account = cursor.fetchone()
 
         log_event(
             category="AUTH",
@@ -293,10 +285,9 @@ class GoogleAuthService:
             level="INFO",
             result="SUCCESS",
             user_id=user_id,
-            actor_login=email,
+            actor_login=account[0] if account else None,
             auth_method="google",
-            message=f"Google-аккаунт {email} успешно привязан",
-            details={"email": email, "user_id": user_id},
+            message="Google-аккаунт привязан к профилю.",
         )
         return email
 
@@ -304,10 +295,9 @@ class GoogleAuthService:
     def unlink_google_account(user_id: int) -> None:
         """Отвязывает Google-аккаунт от профиля пользователя."""
         with get_cursor() as cursor:
-            cursor.execute("SELECT google_email, login FROM dbo.Users WHERE user_id = ?", (user_id,))
+            cursor.execute("SELECT login FROM dbo.Users WHERE user_id = ?", (user_id,))
             row = cursor.fetchone()
-            old_email = row[0] if row else None
-            login = row[1] if row else None
+            login = row[0] if row else None
 
             cursor.execute(
                 "UPDATE dbo.Users SET google_email = NULL WHERE user_id = ?",
@@ -323,5 +313,5 @@ class GoogleAuthService:
             actor_login=login or str(user_id),
             auth_method="google",
             message="Google-аккаунт отвязан от профиля",
-            details={"unlinked_email": old_email, "user_id": user_id},
+            details={"user_id": user_id},
         )

@@ -50,3 +50,33 @@ END;
 
 COMMIT TRANSACTION;
 GO
+
+CREATE OR ALTER PROCEDURE dbo.sp_AppendEventLog
+    @archive_id uniqueidentifier,
+    @event_time datetime2(3),
+    @category nvarchar(20),
+    @level nvarchar(10),
+    @event_code nvarchar(50),
+    @result nvarchar(10),
+    @user_id int,
+    @actor_login nvarchar(100),
+    @auth_method nvarchar(20),
+    @source nvarchar(10),
+    @host_name nvarchar(100),
+    @message nvarchar(500),
+    @details nvarchar(max)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    INSERT INTO dbo.EventLog (archive_id, event_time, category, level, event_code, result,
+        user_id, actor_login, auth_method, source, host_name, message, details)
+    SELECT @archive_id, @event_time, @category, @level, @event_code, @result,
+        u.user_id, @actor_login, @auth_method, @source, @host_name, @message, @details
+    FROM (VALUES (@user_id)) AS actor(user_id)
+    LEFT JOIN dbo.Users AS u WITH (HOLDLOCK) ON u.user_id=actor.user_id
+    WHERE NOT EXISTS (SELECT 1 FROM dbo.EventLog WITH (UPDLOCK, HOLDLOCK) WHERE archive_id=@archive_id);
+END;
+GO
+
+GRANT EXECUTE ON dbo.sp_AppendEventLog TO pharmacy_admin_role, pharmacy_pharmacist_role, pharmacy_reader_role;
+GO
